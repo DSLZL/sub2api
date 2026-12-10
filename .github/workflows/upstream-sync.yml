@@ -1,0 +1,121 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: https://github.com/Wei-Shaw/sub2api.git
+
+jobs:
+  prepare:
+    if: github.repository == 'DSLZL/sub2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.candidate.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare exact merge candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/upstream-sync/sync.py prepare "$RUNNER_TEMP/upstream-sync"
+          "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$UPSTREAM_REPOSITORY"
+      - uses: actions/upload-artifact@v7
+        if: steps.candidate.outputs.mode == 'candidate' || steps.candidate.outputs.mode == 'conflict'
+        with:
+          name: upstream-sync-candidate
+          path: ${{ runner.temp }}/upstream-sync/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'candidate'
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.checks.outputs.outcome }}
+      diagnostics: ${{ steps.checks.outputs.diagnostics }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: upstream-sync-candidate
+          path: ${{ runner.temp }}/upstream-sync/
+      - name: Check out the candidate for verification
+        run: >-
+          python3 .github/upstream-sync/sync.py restore "$RUNNER_TEMP/upstream-sync"
+          candidate "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: candidate/backend/go.mod
+          check-latest: false
+          cache: true
+          cache-dependency-path: candidate/backend/go.sum
+      - name: Verify Go version
+        working-directory: candidate/backend
+        run: |
+          go version
+          expected="$(awk '$1 == "go" { print "go" $2; exit }' go.mod)"
+          test "$(go env GOVERSION)" = "$expected"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: candidate/frontend/pnpm-lock.yaml
+      - name: Run Go and frontend checks on the candidate
+        id: checks
+        run: python3 .github/upstream-sync/sync.py verify "$RUNNER_TEMP/upstream-sync" candidate
+
+  publish:
+    needs: [prepare, verify]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+          (needs.prepare.outputs.mode == 'conflict' ||
+           (needs.verify.result == 'success' && needs.verify.outputs.outcome == 'passed') ||
+           (needs.verify.result == 'failure' && needs.verify.outputs.outcome == 'code-failure')) }}
+    runs-on: ubuntu-latest
+    environment: upstream-sync
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: upstream-sync-candidate
+          path: ${{ runner.temp }}/upstream-sync/
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ vars.UPSTREAM_SYNC_APP_ID }}
+          private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Update main or open a review PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          SYNC_OUTCOME: ${{ needs.verify.outputs.outcome }}
+          SYNC_DIAGNOSTICS: ${{ needs.verify.outputs.diagnostics }}
+        run: |
+          gh auth setup-git --hostname github.com
+          python3 .github/upstream-sync/sync.py publish "$RUNNER_TEMP/upstream-sync" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
