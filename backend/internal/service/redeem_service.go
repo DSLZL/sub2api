@@ -476,9 +476,14 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 
 	// 将事务放入 context，使 repository 方法能够使用同一事务
 	txCtx := dbent.NewTxContext(ctx, tx)
+	var subscription *UserSubscription
 	if redeemCode.Type == RedeemTypeSubscription {
-		if err := s.subscriptionService.checkSubscriptionDayChange(txCtx, userID, *redeemCode.GroupID); err != nil {
+		subscription, err = s.subscriptionService.subscriptionForDayChange(txCtx, userID, *redeemCode.GroupID, true)
+		if err != nil {
 			return nil, err
+		}
+		if redeemCode.ValidityDays < 0 && subscription == nil {
+			return nil, ErrSubscriptionNotFound
 		}
 	}
 
@@ -523,7 +528,7 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		validityDays := redeemCode.ValidityDays
 		if validityDays < 0 {
 			// 负数天数：缩短订阅，减到 0 则取消订阅
-			if err := s.reduceOrCancelSubscription(txCtx, userID, *redeemCode.GroupID, -validityDays, redeemCode.Code); err != nil {
+			if err := s.reduceOrCancelSubscription(txCtx, subscription, -validityDays, redeemCode.Code); err != nil {
 				return nil, fmt.Errorf("reduce or cancel subscription: %w", err)
 			}
 		} else {
@@ -701,23 +706,8 @@ func (s *RedeemService) GetUserHistory(ctx context.Context, userID int64, limit 
 }
 
 // reduceOrCancelSubscription 缩短订阅天数，剩余天数 <= 0 时取消订阅
-func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, groupID int64, reduceDays int, code string) error {
-	sub, err := s.subscriptionService.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
-	if err != nil {
-		return ErrSubscriptionNotFound
-	}
-
-	// Redemption already owns a transaction. Lock and reread the subscription
-	// before computing changes: the redeem-code lock cannot serialize different
-	// codes (or an administrator renewal) targeting the same subscription.
-	sub, err = s.subscriptionService.userSubRepo.GetByIDForUpdate(ctx, sub.ID)
-	if err != nil {
-		return fmt.Errorf("lock subscription for reduction: %w", err)
-	}
-	if sub.NeverExpires {
-		return ErrSubscriptionIndefinite
-	}
-
+// reduceOrCancelSubscription uses the subscription locked by the redemption transaction.
+func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, sub *UserSubscription, reduceDays int, code string) error {
 	now := time.Now()
 	if s.subscriptionService.now != nil {
 		now = s.subscriptionService.now()
@@ -754,7 +744,7 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 	}
 
 	// 失效缓存
-	s.subscriptionService.InvalidateSubCache(userID, groupID)
+	s.subscriptionService.InvalidateSubCache(sub.UserID, sub.GroupID)
 
 	return nil
 }

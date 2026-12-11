@@ -221,21 +221,21 @@ func (s *SubscriptionService) AssignOrExtendSubscription(ctx context.Context, in
 	return s.assignOrExtendSubscription(ctx, input, false)
 }
 
-func (s *SubscriptionService) checkSubscriptionDayChange(ctx context.Context, userID, groupID int64) error {
+func (s *SubscriptionService) subscriptionForDayChange(ctx context.Context, userID, groupID int64, forUpdate bool) (*UserSubscription, error) {
 	sub, err := s.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
-	if err == nil && sub != nil && dbent.TxFromContext(ctx) != nil {
+	if err == nil && sub != nil && forUpdate {
 		sub, err = s.userSubRepo.GetByIDForUpdate(ctx, sub.ID)
 	}
 	if errors.Is(err, ErrSubscriptionNotFound) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sub != nil && sub.NeverExpires {
-		return ErrSubscriptionIndefinite
+		return nil, ErrSubscriptionIndefinite
 	}
-	return nil
+	return sub, nil
 }
 
 func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, input *AssignSubscriptionInput, deferCacheInvalidation bool) (*UserSubscription, bool, error) {

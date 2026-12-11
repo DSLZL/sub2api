@@ -2,9 +2,10 @@ package service
 
 import (
 	"context"
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestRedeemReductionPreservesRemainingTime(t *testing.T) {
@@ -23,12 +24,12 @@ func TestRedeemReductionPreservesRemainingTime(t *testing.T) {
 		{"multiple days", 84 * time.Hour, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sub := UserSubscription{ID: 7, ExpiresAt: now.Add(tc.remaining), Status: SubscriptionStatusActive, Notes: "original"}
+			sub := UserSubscription{ID: 7, UserID: 11, GroupID: 13, ExpiresAt: now.Add(tc.remaining), Status: SubscriptionStatusActive, Notes: "original"}
 			repo := &lockingRenewalRepo{stale: sub, current: sub}
 			subscriptions := NewSubscriptionService(nil, repo, nil, nil, nil)
 			subscriptions.now = func() time.Time { return now }
 			svc := &RedeemService{subscriptionService: subscriptions}
-			require.NoError(t, svc.reduceOrCancelSubscription(context.Background(), 11, 13, tc.days, "deduct"))
+			require.NoError(t, svc.reduceOrCancelSubscription(context.Background(), &sub, tc.days, "deduct"))
 			want := sub.ExpiresAt.AddDate(0, 0, -tc.days)
 			status := SubscriptionStatusActive
 			if tc.expired {

@@ -156,7 +156,7 @@ func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRe
 	if !group.IsSubscriptionType() {
 		return nil, infraerrors.BadRequest("GROUP_TYPE_MISMATCH", "group is not a subscription type")
 	}
-	if err := s.subscriptionSvc.checkSubscriptionDayChange(ctx, req.UserID, plan.GroupID); err != nil {
+	if _, err := s.subscriptionSvc.subscriptionForDayChange(ctx, req.UserID, plan.GroupID, false); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -169,7 +169,7 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	}
 	defer func() { _ = tx.Rollback() }()
 	if plan != nil {
-		if err := s.subscriptionSvc.checkSubscriptionDayChange(dbent.NewTxContext(ctx, tx), req.UserID, plan.GroupID); err != nil {
+		if _, err := s.subscriptionSvc.subscriptionForDayChange(dbent.NewTxContext(ctx, tx), req.UserID, plan.GroupID, true); err != nil {
 			return nil, err
 		}
 	}

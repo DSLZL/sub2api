@@ -64,13 +64,15 @@ func newReductionLockFixture(t *testing.T, name string) (*service.RedeemService,
 }
 func TestRedeemReductionPreservesRenewal(t *testing.T) {
 	redeem, repo, sub, userID, codes := newReductionLockFixture(t, "reduction-renewal")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	renewed := sub.ExpiresAt.AddDate(0, 0, 10)
 	repo.afterRead = func(stale *service.UserSubscription) {
 		// Commit renewal on another connection after the deduction's initial read.
-		require.NoError(t, repo.UserSubscriptionRepository.ExtendExpiry(context.Background(), stale.ID, renewed))
-		require.NoError(t, repo.UserSubscriptionRepository.UpdateNotes(context.Background(), stale.ID, "renewal"))
+		require.NoError(t, repo.UserSubscriptionRepository.ExtendExpiry(ctx, stale.ID, renewed))
+		require.NoError(t, repo.UserSubscriptionRepository.UpdateNotes(ctx, stale.ID, "renewal"))
 	}
-	_, err := redeem.RedeemForAdminFulfillment(context.Background(), userID, codes[0])
+	_, err := redeem.RedeemForAdminFulfillment(ctx, userID, codes[0])
 	require.NoError(t, err)
 	got, err := repo.GetByID(context.Background(), sub.ID)
 	require.NoError(t, err)
