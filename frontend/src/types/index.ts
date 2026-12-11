@@ -2252,12 +2252,14 @@ export interface AssignSubscriptionRequest {
   user_id: number
   group_id: number
   validity_days?: number
+  never_expires?: boolean
 }
 
 export interface BulkAssignSubscriptionRequest {
   user_ids: number[]
   group_id: number
   validity_days?: number
+  never_expires?: boolean
 }
 
 export interface ExtendSubscriptionRequest {

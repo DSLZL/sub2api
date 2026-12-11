@@ -56167,7 +56167,7 @@ func (m *UserSubscriptionMutation) ExpiresAt() (r time.Time, exists bool) {
 // OldExpiresAt returns the old "expires_at" field's value of the UserSubscription entity.
 // If the UserSubscription object wasn't provided to the builder, the object is fetched from the database.
 // An error is returned if the mutation operation is not UpdateOne, or the database query fails.
-func (m *UserSubscriptionMutation) OldExpiresAt(ctx context.Context) (v time.Time, err error) {
+func (m *UserSubscriptionMutation) OldExpiresAt(ctx context.Context) (v *time.Time, err error) {
 	if !m.op.Is(OpUpdateOne) {
 		return v, errors.New("OldExpiresAt is only allowed on UpdateOne operations")
 	}
@@ -56181,9 +56181,22 @@ func (m *UserSubscriptionMutation) OldExpiresAt(ctx context.Context) (v time.Tim
 	return oldValue.ExpiresAt, nil
 }
 
+// ClearExpiresAt clears the value of the "expires_at" field.
+func (m *UserSubscriptionMutation) ClearExpiresAt() {
+	m.expires_at = nil
+	m.clearedFields[usersubscription.FieldExpiresAt] = struct{}{}
+}
+
+// ExpiresAtCleared returns if the "expires_at" field was cleared in this mutation.
+func (m *UserSubscriptionMutation) ExpiresAtCleared() bool {
+	_, ok := m.clearedFields[usersubscription.FieldExpiresAt]
+	return ok
+}
+
 // ResetExpiresAt resets all changes to the "expires_at" field.
 func (m *UserSubscriptionMutation) ResetExpiresAt() {
 	m.expires_at = nil
+	delete(m.clearedFields, usersubscription.FieldExpiresAt)
 }
 
 // SetStatus sets the "status" field.
@@ -57190,6 +57203,9 @@ func (m *UserSubscriptionMutation) ClearedFields() []string {
 	if m.FieldCleared(usersubscription.FieldDeletedAt) {
 		fields = append(fields, usersubscription.FieldDeletedAt)
 	}
+	if m.FieldCleared(usersubscription.FieldExpiresAt) {
+		fields = append(fields, usersubscription.FieldExpiresAt)
+	}
 	if m.FieldCleared(usersubscription.FieldDailyWindowStart) {
 		fields = append(fields, usersubscription.FieldDailyWindowStart)
 	}
@@ -57221,6 +57237,9 @@ func (m *UserSubscriptionMutation) ClearField(name string) error {
 	switch name {
 	case usersubscription.FieldDeletedAt:
 		m.ClearDeletedAt()
+		return nil
+	case usersubscription.FieldExpiresAt:
+		m.ClearExpiresAt()
 		return nil
 	case usersubscription.FieldDailyWindowStart:
 		m.ClearDailyWindowStart()

@@ -476,6 +476,11 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 
 	// 将事务放入 context，使 repository 方法能够使用同一事务
 	txCtx := dbent.NewTxContext(ctx, tx)
+	if redeemCode.Type == RedeemTypeSubscription {
+		if err := s.subscriptionService.checkSubscriptionDayChange(txCtx, userID, *redeemCode.GroupID); err != nil {
+			return nil, err
+		}
+	}
 
 	// 【关键】先标记兑换码为已使用，确保并发安全
 	// 利用数据库乐观锁（WHERE status = 'unused'）保证原子性
@@ -708,6 +713,9 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 	sub, err = s.subscriptionService.userSubRepo.GetByIDForUpdate(ctx, sub.ID)
 	if err != nil {
 		return fmt.Errorf("lock subscription for reduction: %w", err)
+	}
+	if sub.NeverExpires {
+		return ErrSubscriptionIndefinite
 	}
 
 	now := time.Now()

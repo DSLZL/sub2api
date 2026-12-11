@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -31,6 +32,7 @@ var (
 	ErrSubscriptionSuspended       = infraerrors.Forbidden("SUBSCRIPTION_SUSPENDED", "subscription is suspended")
 	ErrSubscriptionAlreadyExists   = infraerrors.Conflict("SUBSCRIPTION_ALREADY_EXISTS", "subscription already exists for this user and group")
 	ErrSubscriptionAssignConflict  = infraerrors.Conflict("SUBSCRIPTION_ASSIGN_CONFLICT", "subscription exists but request conflicts with existing assignment semantics")
+	ErrSubscriptionIndefinite      = infraerrors.Conflict("SUBSCRIPTION_INDEFINITE", "this subscription has no expiration date")
 	ErrSubscriptionNotRevoked      = infraerrors.Conflict("SUBSCRIPTION_NOT_REVOKED", "subscription is not revoked")
 	ErrSubscriptionRestoreConflict = infraerrors.Conflict("SUBSCRIPTION_RESTORE_CONFLICT", "subscription already exists for this user and group")
 	ErrGroupNotSubscriptionType    = infraerrors.BadRequest("GROUP_NOT_SUBSCRIPTION_TYPE", "group is not a subscription type")
@@ -195,6 +197,7 @@ type AssignSubscriptionInput struct {
 	UserID       int64
 	GroupID      int64
 	ValidityDays int
+	NeverExpires bool
 	AssignedBy   int64
 	Notes        string
 }
@@ -218,7 +221,27 @@ func (s *SubscriptionService) AssignOrExtendSubscription(ctx context.Context, in
 	return s.assignOrExtendSubscription(ctx, input, false)
 }
 
+func (s *SubscriptionService) checkSubscriptionDayChange(ctx context.Context, userID, groupID int64) error {
+	sub, err := s.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
+	if err == nil && sub != nil && dbent.TxFromContext(ctx) != nil {
+		sub, err = s.userSubRepo.GetByIDForUpdate(ctx, sub.ID)
+	}
+	if errors.Is(err, ErrSubscriptionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if sub != nil && sub.NeverExpires {
+		return ErrSubscriptionIndefinite
+	}
+	return nil
+}
+
 func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, input *AssignSubscriptionInput, deferCacheInvalidation bool) (*UserSubscription, bool, error) {
+	if input.NeverExpires {
+		return nil, false, ErrSubscriptionIndefinite
+	}
 	// 检查分组是否存在且为订阅类型
 	group, err := s.groupRepo.GetByID(ctx, input.GroupID)
 	if err != nil {
@@ -235,17 +258,9 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 		existingSub = nil
 	}
 
-	validityDays := input.ValidityDays
-	if validityDays <= 0 {
-		validityDays = 30
-	}
-	if validityDays > MaxValidityDays {
-		validityDays = MaxValidityDays
-	}
-
 	// 已有订阅，执行续期（在事务中完成所有更新）
 	if existingSub != nil {
-		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false); err != nil {
+		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, input, false); err != nil {
 			return nil, false, err
 		}
 
@@ -290,8 +305,7 @@ func (s *SubscriptionService) maybeInvalidateAssignmentCaches(userID, groupID in
 func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	ctx context.Context,
 	subscriptionID int64,
-	validityDays int,
-	notes string,
+	input *AssignSubscriptionInput,
 	assignmentSemantics bool,
 ) error {
 	return s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
@@ -299,32 +313,36 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 		if err != nil {
 			return fmt.Errorf("lock subscription for renewal: %w", err)
 		}
-		if assignmentSemantics && existingSub.Status == SubscriptionStatusSuspended {
+		if assignmentSemantics && existingSub.Status == SubscriptionStatusSuspended && existingSub.NeverExpires == input.NeverExpires {
 			return nil
 		}
-
 		now := time.Now()
 		if s.now != nil {
 			now = s.now()
 		}
-		isExpired := !existingSub.ExpiresAt.After(now)
+		isExpired := !existingSub.hasTimeRemaining(now)
 		if assignmentSemantics {
-			isExpired = existingSub.Status == SubscriptionStatusExpired ||
-				(existingSub.Status != SubscriptionStatusSuspended && !existingSub.ExpiresAt.After(now))
+			isExpired = !existingSub.NeverExpires && (existingSub.Status == SubscriptionStatusExpired ||
+				(existingSub.Status != SubscriptionStatusSuspended && isExpired))
+			if !isExpired {
+				return subscriptionAssignConflict(existingSub, input)
+			}
+		} else if existingSub.NeverExpires {
+			return ErrSubscriptionIndefinite
 		}
-		newExpiresAt := existingSub.ExpiresAt.AddDate(0, 0, validityDays)
+		from := existingSub.ExpiresAt
 		if isExpired {
-			newExpiresAt = now.AddDate(0, 0, validityDays)
+			from = now
 		}
-		if newExpiresAt.After(MaxExpiresAt) {
-			newExpiresAt = MaxExpiresAt
-		}
+		newExpiresAt := subscriptionAssignmentExpiry(from, input)
+		notes := input.Notes
 		if assignmentSemantics && strings.TrimSpace(existingSub.Notes) == strings.TrimSpace(notes) {
 			notes = ""
 		}
 
 		if isExpired {
 			renewed := renewedSubscriptionTerm(existingSub, notes, now, newExpiresAt)
+			renewed.NeverExpires = input.NeverExpires
 			if err := s.userSubRepo.Update(txCtx, renewed); err != nil {
 				return fmt.Errorf("renew expired subscription: %w", err)
 			}
@@ -409,30 +427,18 @@ func appendSubscriptionNotes(existingNotes, newNotes string) string {
 
 // createSubscription 创建新订阅（内部方法）
 func (s *SubscriptionService) createSubscription(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, error) {
-	validityDays := input.ValidityDays
-	if validityDays <= 0 {
-		validityDays = 30
-	}
-	if validityDays > MaxValidityDays {
-		validityDays = MaxValidityDays
-	}
-
 	now := time.Now()
-	expiresAt := now.AddDate(0, 0, validityDays)
-	if expiresAt.After(MaxExpiresAt) {
-		expiresAt = MaxExpiresAt
-	}
-
 	sub := &UserSubscription{
-		UserID:     input.UserID,
-		GroupID:    input.GroupID,
-		StartsAt:   now,
-		ExpiresAt:  expiresAt,
-		Status:     SubscriptionStatusActive,
-		AssignedAt: now,
-		Notes:      input.Notes,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		UserID:       input.UserID,
+		GroupID:      input.GroupID,
+		StartsAt:     now,
+		ExpiresAt:    subscriptionAssignmentExpiry(now, input),
+		NeverExpires: input.NeverExpires,
+		Status:       SubscriptionStatusActive,
+		AssignedAt:   now,
+		Notes:        input.Notes,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	// 只有当 AssignedBy > 0 时才设置（0 表示系统分配，如兑换码）
 	if input.AssignedBy > 0 {
@@ -452,6 +458,7 @@ type BulkAssignSubscriptionInput struct {
 	UserIDs      []int64
 	GroupID      int64
 	ValidityDays int
+	NeverExpires bool
 	AssignedBy   int64
 	Notes        string
 }
@@ -480,6 +487,7 @@ func (s *SubscriptionService) BulkAssignSubscription(ctx context.Context, input 
 			UserID:       userID,
 			GroupID:      input.GroupID,
 			ValidityDays: input.ValidityDays,
+			NeverExpires: input.NeverExpires,
 			AssignedBy:   input.AssignedBy,
 			Notes:        input.Notes,
 		})
@@ -504,6 +512,14 @@ func (s *SubscriptionService) BulkAssignSubscription(ctx context.Context, input 
 }
 
 func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, bool, error) {
+	sub, reused, err := s.ensureSubscriptionAssigned(ctx, input)
+	if err == nil && input.NeverExpires && dbent.TxFromContext(ctx) == nil {
+		err = s.invalidateSubscriptionCaches(input.UserID, input.GroupID)
+	}
+	return sub, reused, err
+}
+
+func (s *SubscriptionService) ensureSubscriptionAssigned(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, bool, error) {
 	// 检查分组是否存在且为订阅类型
 	group, err := s.groupRepo.GetByID(ctx, input.GroupID)
 	if err != nil {
@@ -524,20 +540,19 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 			return nil, false, getErr
 		}
 		now := time.Now()
-		if sub.Status == SubscriptionStatusExpired ||
-			(sub.Status != SubscriptionStatusSuspended && !sub.ExpiresAt.After(now)) {
-			validityDays := normalizeAssignValidityDays(input.ValidityDays)
-			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, true); err != nil {
+		if !sub.NeverExpires && (sub.Status == SubscriptionStatusExpired ||
+			(sub.Status != SubscriptionStatusSuspended && !sub.hasTimeRemaining(now))) {
+			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, input, true); err != nil {
 				return nil, false, err
 			}
-			s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)
+			if !input.NeverExpires {
+				s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)
+			}
 			renewed, getErr := s.userSubRepo.GetByID(ctx, sub.ID)
 			return renewed, true, getErr
 		}
-		if conflictReason, conflict := detectAssignSemanticConflict(sub, input); conflict {
-			return nil, false, ErrSubscriptionAssignConflict.WithMetadata(map[string]string{
-				"conflict_reason": conflictReason,
-			})
+		if err := subscriptionAssignConflict(sub, input); err != nil {
+			return nil, false, err
 		}
 		return sub, true, nil
 	}
@@ -547,18 +562,18 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 		return nil, false, err
 	}
 
-	// 失效订阅缓存
-	s.InvalidateSubCache(input.UserID, input.GroupID)
-	if s.billingCacheService != nil {
-		userID, groupID := input.UserID, input.GroupID
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.billingCacheService.InvalidateSubscription(cacheCtx, userID, groupID)
-		}()
+	if !input.NeverExpires {
+		s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)
 	}
 
 	return sub, false, nil
+}
+
+func subscriptionAssignConflict(existing *UserSubscription, input *AssignSubscriptionInput) error {
+	if reason, conflict := detectAssignSemanticConflict(existing, input); conflict {
+		return ErrSubscriptionAssignConflict.WithMetadata(map[string]string{"conflict_reason": reason})
+	}
+	return nil
 }
 
 func detectAssignSemanticConflict(existing *UserSubscription, input *AssignSubscriptionInput) (string, bool) {
@@ -566,15 +581,9 @@ func detectAssignSemanticConflict(existing *UserSubscription, input *AssignSubsc
 		return "", false
 	}
 
-	normalizedDays := normalizeAssignValidityDays(input.ValidityDays)
-	if !existing.StartsAt.IsZero() {
-		expectedExpiresAt := existing.StartsAt.AddDate(0, 0, normalizedDays)
-		if expectedExpiresAt.After(MaxExpiresAt) {
-			expectedExpiresAt = MaxExpiresAt
-		}
-		if !existing.ExpiresAt.Equal(expectedExpiresAt) {
-			return "validity_days_mismatch", true
-		}
+	if existing.NeverExpires != input.NeverExpires ||
+		(!existing.NeverExpires && !existing.StartsAt.IsZero() && !existing.ExpiresAt.Equal(subscriptionAssignmentExpiry(existing.StartsAt, input))) {
+		return "validity_days_mismatch", true
 	}
 
 	existingNotes := strings.TrimSpace(existing.Notes)
@@ -584,6 +593,17 @@ func detectAssignSemanticConflict(existing *UserSubscription, input *AssignSubsc
 	}
 
 	return "", false
+}
+
+func subscriptionAssignmentExpiry(from time.Time, input *AssignSubscriptionInput) time.Time {
+	if input.NeverExpires {
+		return time.Time{}
+	}
+	expiresAt := from.AddDate(0, 0, normalizeAssignValidityDays(input.ValidityDays))
+	if expiresAt.After(MaxExpiresAt) {
+		return MaxExpiresAt
+	}
+	return expiresAt
 }
 
 func normalizeAssignValidityDays(days int) int {
@@ -635,7 +655,7 @@ func (s *SubscriptionService) RestoreSubscription(ctx context.Context, subscript
 
 	restoredStatus := sub.Status
 	now := time.Now()
-	if restoredStatus == SubscriptionStatusActive && !sub.ExpiresAt.After(now) {
+	if restoredStatus == SubscriptionStatusActive && !sub.hasTimeRemaining(now) {
 		restoredStatus = SubscriptionStatusExpired
 	}
 
@@ -650,8 +670,49 @@ func (s *SubscriptionService) RestoreSubscription(ctx context.Context, subscript
 	return restored, nil
 }
 
-// ExtendSubscription 调整订阅时长（正数延长，负数缩短）
+func (s *SubscriptionService) MakeIndefinite(ctx context.Context, subscriptionID int64) (*UserSubscription, error) {
+	var sub *UserSubscription
+	err := s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
+		var err error
+		sub, err = s.userSubRepo.GetByIDForUpdate(txCtx, subscriptionID)
+		if err != nil {
+			return err
+		}
+		if sub.Status == SubscriptionStatusSuspended {
+			return ErrSubscriptionSuspended
+		}
+		now := time.Now()
+		if s.now != nil {
+			now = s.now()
+		}
+		if sub.Status != SubscriptionStatusActive || !sub.hasTimeRemaining(now) {
+			return ErrSubscriptionExpired
+		}
+		if sub.NeverExpires {
+			return nil
+		}
+		sub.NeverExpires = true
+		sub.ExpiresAt = time.Time{}
+		return s.userSubRepo.Update(txCtx, sub)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		if err := s.invalidateSubscriptionCaches(sub.UserID, sub.GroupID); err != nil {
+			return nil, err
+		}
+	}
+	return s.userSubRepo.GetByID(ctx, subscriptionID)
+}
+
+// ExtendSubscription 调整订阅时长（正数延长，负数缩短）。
 func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscriptionID int64, days int) (*UserSubscription, error) {
+	return s.extendSubscription(ctx, subscriptionID, days, false)
+}
+
+func (s *SubscriptionService) extendSubscription(ctx context.Context, subscriptionID int64, days int, revokeIfExhausted bool) (*UserSubscription, error) {
+	var revoked *UserSubscription
 	err := s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
 		// Lock the row before reading its expiry. Without this lock, concurrent
 		// adjustments can both calculate from the same stale expiry and lose one
@@ -659,6 +720,9 @@ func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscripti
 		sub, err := s.userSubRepo.GetByIDForUpdate(txCtx, subscriptionID)
 		if err != nil {
 			return ErrSubscriptionNotFound
+		}
+		if sub.NeverExpires {
+			return ErrSubscriptionIndefinite
 		}
 
 		// 限制调整天数范围
@@ -696,6 +760,10 @@ func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscripti
 
 		// 检查新的过期时间必须大于当前时间
 		if !newExpiresAt.After(now) {
+			if revokeIfExhausted {
+				revoked = sub
+				return s.userSubRepo.Delete(txCtx, subscriptionID)
+			}
 			return ErrAdjustWouldExpire
 		}
 
@@ -713,6 +781,14 @@ func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscripti
 	})
 	if err != nil {
 		return nil, err
+	}
+	if revoked != nil {
+		if dbent.TxFromContext(ctx) == nil {
+			if err := s.invalidateSubscriptionCaches(revoked.UserID, revoked.GroupID); err != nil {
+				return nil, err
+			}
+		}
+		return revoked, nil
 	}
 
 	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
@@ -857,7 +933,7 @@ func normalizeSubscriptionStatus(subs []UserSubscription) {
 	now := time.Now()
 	for i := range subs {
 		sub := &subs[i]
-		if sub.Status == SubscriptionStatusActive && !sub.ExpiresAt.After(now) {
+		if sub.Status == SubscriptionStatusActive && !sub.hasTimeRemaining(now) {
 			sub.Status = SubscriptionStatusExpired
 		}
 	}
@@ -1005,13 +1081,13 @@ func (s *SubscriptionService) CheckUsageLimits(ctx context.Context, sub *UserSub
 func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, group *Group) (needsMaintenance bool, err error) {
 	now := s.now()
 	// 1. 验证订阅状态
-	if sub.Status == SubscriptionStatusExpired {
+	if sub.Status == SubscriptionStatusExpired || sub.Status == SubscriptionStatusRevoked {
 		return false, ErrSubscriptionExpired
 	}
 	if sub.Status == SubscriptionStatusSuspended {
 		return false, ErrSubscriptionSuspended
 	}
-	if !sub.ExpiresAt.After(now) {
+	if !sub.hasTimeRemaining(now) {
 		return false, ErrSubscriptionExpired
 	}
 
@@ -1098,8 +1174,8 @@ func (s *SubscriptionService) RecordUsage(ctx context.Context, subscriptionID in
 type SubscriptionProgress struct {
 	ID            int64                `json:"id"`
 	GroupName     string               `json:"group_name"`
-	ExpiresAt     time.Time            `json:"expires_at"`
-	ExpiresInDays int                  `json:"expires_in_days"`
+	ExpiresAt     *time.Time           `json:"expires_at"`
+	ExpiresInDays *int                 `json:"expires_in_days"`
 	Daily         *UsageWindowProgress `json:"daily,omitempty"`
 	Weekly        *UsageWindowProgress `json:"weekly,omitempty"`
 	Monthly       *UsageWindowProgress `json:"monthly,omitempty"`
@@ -1137,10 +1213,13 @@ func (s *SubscriptionService) GetSubscriptionProgress(ctx context.Context, subsc
 // calculateProgress 根据已加载的订阅和分组数据计算使用进度（纯内存计算，无 DB 查询）
 func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Group) *SubscriptionProgress {
 	progress := &SubscriptionProgress{
-		ID:            sub.ID,
-		GroupName:     group.Name,
-		ExpiresAt:     sub.ExpiresAt,
-		ExpiresInDays: sub.DaysRemaining(),
+		ID:        sub.ID,
+		GroupName: group.Name,
+		ExpiresAt: sub.ExpirationTime(),
+	}
+	if !sub.NeverExpires {
+		days := sub.DaysRemaining()
+		progress.ExpiresInDays = &days
 	}
 
 	// 日进度
@@ -1250,7 +1329,7 @@ func (s *SubscriptionService) GetUserSubscriptionsWithProgress(ctx context.Conte
 
 // ValidateSubscription 验证订阅是否有效
 func (s *SubscriptionService) ValidateSubscription(ctx context.Context, sub *UserSubscription) error {
-	if sub.Status == SubscriptionStatusExpired {
+	if sub.Status == SubscriptionStatusExpired || sub.Status == SubscriptionStatusRevoked {
 		return ErrSubscriptionExpired
 	}
 	if sub.Status == SubscriptionStatusSuspended {

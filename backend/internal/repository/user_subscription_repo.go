@@ -22,6 +22,10 @@ func NewUserSubscriptionRepository(client *dbent.Client) service.UserSubscriptio
 	return &userSubscriptionRepository{client: client}
 }
 
+func subscriptionNotExpired(now time.Time) predicate.UserSubscription {
+	return usersubscription.Or(usersubscription.ExpiresAtIsNil(), usersubscription.ExpiresAtGT(now))
+}
+
 func (r *userSubscriptionRepository) Create(ctx context.Context, sub *service.UserSubscription) error {
 	if sub == nil {
 		return service.ErrSubscriptionNilInput
@@ -31,7 +35,7 @@ func (r *userSubscriptionRepository) Create(ctx context.Context, sub *service.Us
 	builder := client.UserSubscription.Create().
 		SetUserID(sub.UserID).
 		SetGroupID(sub.GroupID).
-		SetExpiresAt(sub.ExpiresAt).
+		SetNillableExpiresAt(sub.ExpirationTime()).
 		SetNillableDailyWindowStart(sub.DailyWindowStart).
 		SetNillableWeeklyWindowStart(sub.WeeklyWindowStart).
 		SetNillableMonthlyWindowStart(sub.MonthlyWindowStart).
@@ -121,7 +125,7 @@ func (r *userSubscriptionRepository) GetActiveByUserIDAndGroupID(ctx context.Con
 			usersubscription.UserIDEQ(userID),
 			usersubscription.GroupIDEQ(groupID),
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			usersubscription.ExpiresAtGT(time.Now()),
+			subscriptionNotExpired(time.Now()),
 		).
 		WithGroup().
 		Only(ctx)
@@ -141,7 +145,6 @@ func (r *userSubscriptionRepository) Update(ctx context.Context, sub *service.Us
 		SetUserID(sub.UserID).
 		SetGroupID(sub.GroupID).
 		SetStartsAt(sub.StartsAt).
-		SetExpiresAt(sub.ExpiresAt).
 		SetStatus(sub.Status).
 		SetNillableDailyWindowStart(sub.DailyWindowStart).
 		SetNillableWeeklyWindowStart(sub.WeeklyWindowStart).
@@ -152,6 +155,11 @@ func (r *userSubscriptionRepository) Update(ctx context.Context, sub *service.Us
 		SetNillableAssignedBy(sub.AssignedBy).
 		SetAssignedAt(sub.AssignedAt).
 		SetNotes(sub.Notes)
+	if sub.NeverExpires {
+		builder.ClearExpiresAt()
+	} else {
+		builder.SetExpiresAt(sub.ExpiresAt)
+	}
 
 	updated, err := builder.Save(ctx)
 	if err == nil {
@@ -201,7 +209,7 @@ func (r *userSubscriptionRepository) ListActiveByUserID(ctx context.Context, use
 		Where(
 			usersubscription.UserIDEQ(userID),
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			usersubscription.ExpiresAtGT(time.Now()),
+			subscriptionNotExpired(time.Now()),
 		).
 		WithGroup().
 		Order(dbent.Desc(usersubscription.FieldCreatedAt)).
@@ -260,7 +268,7 @@ func (r *userSubscriptionRepository) List(ctx context.Context, params pagination
 		// Active: status is active AND not yet expired
 		q = q.Where(
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			usersubscription.ExpiresAtGT(now),
+			subscriptionNotExpired(now),
 		)
 	case service.SubscriptionStatusExpired:
 		// Expired: status is expired OR (status is active but already expired)
@@ -542,7 +550,7 @@ func (r *userSubscriptionRepository) CountActiveByGroupID(ctx context.Context, g
 		Where(
 			usersubscription.GroupIDEQ(groupID),
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			usersubscription.ExpiresAtGT(time.Now()),
+			subscriptionNotExpired(time.Now()),
 		).
 		Count(ctx)
 	return int64(count), err
@@ -645,7 +653,7 @@ func userSubscriptionEntityToServiceWithStatusMapping(m *dbent.UserSubscription,
 		UserID:             m.UserID,
 		GroupID:            m.GroupID,
 		StartsAt:           m.StartsAt,
-		ExpiresAt:          m.ExpiresAt,
+		NeverExpires:       m.ExpiresAt == nil,
 		Status:             status,
 		DailyWindowStart:   m.DailyWindowStart,
 		WeeklyWindowStart:  m.WeeklyWindowStart,
@@ -659,6 +667,9 @@ func userSubscriptionEntityToServiceWithStatusMapping(m *dbent.UserSubscription,
 		CreatedAt:          m.CreatedAt,
 		UpdatedAt:          m.UpdatedAt,
 		DeletedAt:          m.DeletedAt,
+	}
+	if m.ExpiresAt != nil {
+		out.ExpiresAt = *m.ExpiresAt
 	}
 	if m.Edges.User != nil {
 		out.User = userEntityToService(m.Edges.User)

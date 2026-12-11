@@ -43,7 +43,8 @@ func NewSubscriptionHandler(subscriptionService *service.SubscriptionService) *S
 type AssignSubscriptionRequest struct {
 	UserID       int64  `json:"user_id" binding:"required"`
 	GroupID      int64  `json:"group_id" binding:"required"`
-	ValidityDays int    `json:"validity_days" binding:"omitempty,max=36500"` // max 100 years
+	ValidityDays *int   `json:"validity_days" binding:"omitempty,max=36500"` // max 100 years
+	NeverExpires bool   `json:"never_expires"`
 	Notes        string `json:"notes"`
 }
 
@@ -51,7 +52,8 @@ type AssignSubscriptionRequest struct {
 type BulkAssignSubscriptionRequest struct {
 	UserIDs      []int64 `json:"user_ids" binding:"required,min=1,max=100,dive,gt=0"`
 	GroupID      int64   `json:"group_id" binding:"required"`
-	ValidityDays int     `json:"validity_days" binding:"omitempty,max=36500"` // max 100 years
+	ValidityDays *int    `json:"validity_days" binding:"omitempty,max=36500"` // max 100 years
+	NeverExpires bool    `json:"never_expires"`
 	Notes        string  `json:"notes"`
 }
 
@@ -141,6 +143,10 @@ func (h *SubscriptionHandler) Assign(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	days, ok := subscriptionValidityDays(c, req.ValidityDays, req.NeverExpires)
+	if !ok {
+		return
+	}
 
 	// Get admin user ID from context
 	adminID := getAdminIDFromContext(c)
@@ -148,7 +154,8 @@ func (h *SubscriptionHandler) Assign(c *gin.Context) {
 	subscription, err := h.subscriptionService.AssignSubscription(c.Request.Context(), &service.AssignSubscriptionInput{
 		UserID:       req.UserID,
 		GroupID:      req.GroupID,
-		ValidityDays: req.ValidityDays,
+		ValidityDays: days,
+		NeverExpires: req.NeverExpires,
 		AssignedBy:   adminID,
 		Notes:        req.Notes,
 	})
@@ -168,6 +175,10 @@ func (h *SubscriptionHandler) BulkAssign(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	days, ok := subscriptionValidityDays(c, req.ValidityDays, req.NeverExpires)
+	if !ok {
+		return
+	}
 
 	// Get admin user ID from context
 	adminID := getAdminIDFromContext(c)
@@ -175,7 +186,8 @@ func (h *SubscriptionHandler) BulkAssign(c *gin.Context) {
 	result, err := h.subscriptionService.BulkAssignSubscription(c.Request.Context(), &service.BulkAssignSubscriptionInput{
 		UserIDs:      req.UserIDs,
 		GroupID:      req.GroupID,
-		ValidityDays: req.ValidityDays,
+		ValidityDays: days,
+		NeverExpires: req.NeverExpires,
 		AssignedBy:   adminID,
 		Notes:        req.Notes,
 	})
@@ -185,6 +197,17 @@ func (h *SubscriptionHandler) BulkAssign(c *gin.Context) {
 	}
 
 	response.Success(c, adminSubscriptionResponse(c, dto.BulkAssignResultFromService(result)))
+}
+
+func subscriptionValidityDays(c *gin.Context, days *int, neverExpires bool) (int, bool) {
+	if days == nil {
+		return 0, true
+	}
+	if neverExpires {
+		response.BadRequest(c, "validity_days and never_expires are mutually exclusive")
+		return 0, false
+	}
+	return *days, true
 }
 
 // BulkAction applies one operation to selected subscriptions, returning each outcome.
@@ -202,6 +225,20 @@ func (h *SubscriptionHandler) BulkAction(c *gin.Context) {
 	executeAdminIdempotentJSONWithTimeout(c, "admin.subscriptions.bulk-action", req, service.DefaultWriteIdempotencyTTL(), 2*time.Minute, func(ctx context.Context) (any, error) {
 		return h.subscriptionService.BulkSubscriptionAction(ctx, &req)
 	})
+}
+
+func (h *SubscriptionHandler) MakeIndefinite(c *gin.Context) {
+	subscriptionID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || subscriptionID <= 0 {
+		response.BadRequest(c, "Invalid subscription ID")
+		return
+	}
+	sub, err := h.subscriptionService.MakeIndefinite(c.Request.Context(), subscriptionID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, adminSubscriptionResponse(c, dto.UserSubscriptionFromServiceAdmin(sub)))
 }
 
 // Extend handles adjusting a subscription (extend or shorten)

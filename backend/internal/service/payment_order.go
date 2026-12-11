@@ -156,6 +156,9 @@ func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRe
 	if !group.IsSubscriptionType() {
 		return nil, infraerrors.BadRequest("GROUP_TYPE_MISMATCH", "group is not a subscription type")
 	}
+	if err := s.subscriptionSvc.checkSubscriptionDayChange(ctx, req.UserID, plan.GroupID); err != nil {
+		return nil, err
+	}
 	return plan, nil
 }
 
@@ -165,6 +168,11 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		return nil, fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if plan != nil {
+		if err := s.subscriptionSvc.checkSubscriptionDayChange(dbent.NewTxContext(ctx, tx), req.UserID, plan.GroupID); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.checkPendingLimit(ctx, tx, req.UserID, cfg.MaxPendingOrders); err != nil {
 		return nil, err
 	}

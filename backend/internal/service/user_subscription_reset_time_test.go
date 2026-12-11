@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -8,6 +9,57 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestIndefiniteSubscriptionAdvancesQuotaWindows(t *testing.T) {
+	now := time.Now().UTC()
+	start := now.AddDate(0, 0, -35)
+	sub := &UserSubscription{
+		StartsAt: start, ExpiresAt: start.AddDate(0, 0, 1), NeverExpires: true, Status: SubscriptionStatusActive,
+		DailyWindowStart: &start, WeeklyWindowStart: &start, MonthlyWindowStart: &start,
+		DailyUsageUSD: 2, WeeklyUsageUSD: 2, MonthlyUsageUSD: 2,
+	}
+	group := &Group{DailyLimitUSD: ptrFloat64(1), WeeklyLimitUSD: ptrFloat64(1), MonthlyLimitUSD: ptrFloat64(1)}
+	svc := &SubscriptionService{now: func() time.Time { return now }}
+
+	needsMaintenance, err := svc.ValidateAndCheckLimits(sub, group)
+	require.NoError(t, err)
+	require.True(t, needsMaintenance)
+	require.Zero(t, sub.DailyUsageUSD)
+	require.Zero(t, sub.WeeklyUsageUSD)
+	require.Zero(t, sub.MonthlyUsageUSD)
+
+	sub.Status = SubscriptionStatusRevoked
+	_, err = svc.ValidateAndCheckLimits(sub, group)
+	require.ErrorIs(t, err, ErrSubscriptionExpired)
+}
+
+type indefiniteBillingRepo struct {
+	userSubRepoNoop
+	sub UserSubscription
+}
+
+func (r *indefiniteBillingRepo) GetActiveByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
+	return &r.sub, nil
+}
+
+func TestIndefiniteSubscriptionBillingStillEnforcesQuota(t *testing.T) {
+	repo := &indefiniteBillingRepo{sub: UserSubscription{
+		Status: SubscriptionStatusActive, NeverExpires: true, ExpiresAt: time.Now().Add(-time.Hour),
+	}}
+	billing := &BillingCacheService{subRepo: repo}
+	group := &Group{ID: 1, DailyLimitUSD: ptrFloat64(1), WeeklyLimitUSD: ptrFloat64(1), MonthlyLimitUSD: ptrFloat64(1)}
+	ctx := context.Background()
+	require.NoError(t, billing.checkSubscriptionEligibility(ctx, 1, group, nil))
+
+	repo.sub.DailyUsageUSD = 2
+	require.ErrorIs(t, billing.checkSubscriptionEligibility(ctx, 1, group, nil), ErrDailyLimitExceeded)
+	repo.sub.DailyUsageUSD, repo.sub.WeeklyUsageUSD = 0, 2
+	require.ErrorIs(t, billing.checkSubscriptionEligibility(ctx, 1, group, nil), ErrWeeklyLimitExceeded)
+	repo.sub.WeeklyUsageUSD, repo.sub.MonthlyUsageUSD = 0, 2
+	require.ErrorIs(t, billing.checkSubscriptionEligibility(ctx, 1, group, nil), ErrMonthlyLimitExceeded)
+	repo.sub.Status = SubscriptionStatusRevoked
+	require.ErrorIs(t, billing.checkSubscriptionEligibility(ctx, 1, group, nil), ErrSubscriptionInvalid)
+}
 
 // 周窗口初始化在开通日零点（legacy anchor）时，automaticWindowStartAt 会把实际
 // 推进锚点修正为 StartsAt。展示层的 WeeklyResetTime 必须应用同一修正，

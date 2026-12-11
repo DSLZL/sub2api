@@ -43,6 +43,7 @@ var (
 type subscriptionCacheData struct {
 	Status       string
 	ExpiresAt    time.Time
+	NeverExpires bool
 	DailyUsage   float64
 	WeeklyUsage  float64
 	MonthlyUsage float64
@@ -445,6 +446,7 @@ func (s *BillingCacheService) convertFromPortsData(data *SubscriptionCacheData) 
 	return &subscriptionCacheData{
 		Status:       data.Status,
 		ExpiresAt:    data.ExpiresAt,
+		NeverExpires: data.NeverExpires,
 		DailyUsage:   data.DailyUsage,
 		WeeklyUsage:  data.WeeklyUsage,
 		MonthlyUsage: data.MonthlyUsage,
@@ -456,6 +458,7 @@ func (s *BillingCacheService) convertToPortsData(data *subscriptionCacheData) *S
 	return &SubscriptionCacheData{
 		Status:       data.Status,
 		ExpiresAt:    data.ExpiresAt,
+		NeverExpires: data.NeverExpires,
 		DailyUsage:   data.DailyUsage,
 		WeeklyUsage:  data.WeeklyUsage,
 		MonthlyUsage: data.MonthlyUsage,
@@ -473,6 +476,7 @@ func (s *BillingCacheService) getSubscriptionFromDB(ctx context.Context, userID,
 	return &subscriptionCacheData{
 		Status:       sub.Status,
 		ExpiresAt:    sub.ExpiresAt,
+		NeverExpires: sub.NeverExpires,
 		DailyUsage:   sub.DailyUsageUSD,
 		WeeklyUsage:  sub.WeeklyUsageUSD,
 		MonthlyUsage: sub.MonthlyUsageUSD,
@@ -1063,7 +1067,7 @@ func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, 
 	}
 
 	// 检查是否过期
-	if time.Now().After(subData.ExpiresAt) {
+	if !subData.NeverExpires && time.Now().After(subData.ExpiresAt) {
 		return ErrSubscriptionInvalid
 	}
 

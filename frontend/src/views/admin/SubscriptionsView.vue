@@ -419,12 +419,21 @@
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1">
               <button
-                v-if="row.status === 'active' || row.status === 'expired'"
+                v-if="row.expires_at && (row.status === 'active' || row.status === 'expired')"
                 @click="handleExtend(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
               >
                 <Icon name="calendar" size="sm" />
                 <span class="text-xs">{{ t('admin.subscriptions.adjust') }}</span>
+              </button>
+              <button
+                v-if="row.status === 'active' && row.expires_at"
+                @click="makingIndefiniteSubscription = row"
+                :disabled="submitting"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
+              >
+                <Icon name="calendar" size="sm" />
+                <span class="text-xs">{{ t('admin.subscriptions.makeIndefinite') }}</span>
               </button>
               <button
                 v-if="row.status === 'active'"
@@ -489,7 +498,7 @@
 
     <!-- Assign Subscription Modal -->
     <BaseDialog
-      :show="showAssignModal"
+      :show="showAssignModal && makingIndefiniteSubscription === null"
       :title="t('admin.subscriptions.assignSubscription')"
       width="normal"
       :show-close-button="!submitting"
@@ -606,7 +615,11 @@
           </Select>
           <p class="input-hint">{{ t('admin.subscriptions.groupHint') }}</p>
         </div>
-        <div>
+        <label class="flex items-center gap-2 text-sm">
+          <input v-model="assignForm.never_expires" name="never_expires" type="checkbox" :disabled="submitting" class="h-4 w-4 rounded text-primary-600" />
+          {{ t('admin.subscriptions.noExpiration') }}
+        </label>
+        <div v-if="!assignForm.never_expires">
           <label class="input-label">{{ t('admin.subscriptions.form.validityDays') }}</label>
           <input v-model.number="assignForm.validity_days" type="number" min="1" max="36500" step="1" :disabled="submitting" class="input" />
           <p class="input-hint">{{ t('admin.subscriptions.validityHint') }}</p>
@@ -756,6 +769,19 @@
       :cancel-text="t('common.cancel')"
       @confirm="confirmResetQuota"
       @cancel="showResetQuotaConfirm = false"
+    />
+    <ConfirmDialog
+      :show="makingIndefiniteSubscription !== null"
+      :title="t('admin.subscriptions.makeIndefinite')"
+      :message="showAssignModal
+        ? t('admin.subscriptions.makeIndefiniteFromAssignConfirm', {
+          user: makingIndefiniteSubscription?.user?.email ?? makingIndefiniteSubscription?.user_id,
+          group: makingIndefiniteSubscription?.group?.name ?? makingIndefiniteSubscription?.group_id
+        })
+        : t('admin.subscriptions.makeIndefiniteConfirm')"
+      :confirm-text="t('admin.subscriptions.makeIndefinite')"
+      @confirm="confirmMakeIndefinite"
+      @cancel="!submitting && (makingIndefiniteSubscription = null)"
     />
     <!-- Subscription Guide Modal -->
     <teleport to="body">
@@ -1092,11 +1118,13 @@ const resettingQuota = ref(false)
 const extendingSubscription = ref<UserSubscription | null>(null)
 const revokingSubscription = ref<UserSubscription | null>(null)
 const restoringSubscription = ref<UserSubscription | null>(null)
+const makingIndefiniteSubscription = ref<UserSubscription | null>(null)
 
 const assignForm = reactive({
   user_id: null as number | null,
   group_id: null as number | null,
-  validity_days: 30
+  validity_days: 30,
+  never_expires: false
 })
 
 const extendForm = reactive({
@@ -1333,6 +1361,7 @@ const closeAssignModal = () => {
   assignForm.user_id = null
   assignForm.group_id = null
   assignForm.validity_days = 30
+  assignForm.never_expires = false
   // Clear user search state
   selectedUser.value = null
   userSearchKeyword.value = ''
@@ -1340,8 +1369,19 @@ const closeAssignModal = () => {
   showUserDropdown.value = false
 }
 
+const offerIndefiniteConversion = async (userId: number, groupId: number) => {
+  const result = await adminAPI.subscriptions.list(1, 1, {
+    user_id: userId, group_id: groupId, status: 'active'
+  }).catch(() => null)
+  makingIndefiniteSubscription.value = result?.items.find((subscription) =>
+    subscription.user_id === userId && subscription.group_id === groupId &&
+    subscription.status === 'active' && subscription.expires_at
+  ) ?? null
+  return makingIndefiniteSubscription.value !== null
+}
+
 const handleAssignSubscription = async () => {
-  if (submitting.value) return
+  if (submitting.value || makingIndefiniteSubscription.value) return
   if (batchAssignEnabled.value ? assignUsers.value.length === 0 : !assignForm.user_id) {
     appStore.showError(t('admin.subscriptions.pleaseSelectUser'))
     return
@@ -1350,18 +1390,22 @@ const handleAssignSubscription = async () => {
     appStore.showError(t('admin.subscriptions.pleaseSelectGroup'))
     return
   }
-  if (!Number.isInteger(assignForm.validity_days) || assignForm.validity_days < 1 || assignForm.validity_days > 36500) {
+  if (!assignForm.never_expires && (!Number.isInteger(assignForm.validity_days) || assignForm.validity_days < 1 || assignForm.validity_days > 36500)) {
     appStore.showError(t('admin.subscriptions.validityDaysRequired'))
     return
   }
 
+  const userId = assignForm.user_id
+  const groupId = assignForm.group_id
+  const canConvert = !batchAssignEnabled.value && assignForm.never_expires && userId !== null
+  const term = assignForm.never_expires ? { never_expires: true } : { validity_days: assignForm.validity_days }
   submitting.value = true
   try {
     if (batchAssignEnabled.value) {
       batchAssignResult.value = await adminAPI.subscriptions.bulkAssign({
         user_ids: assignUsers.value.map((user) => user.id),
         group_id: assignForm.group_id,
-        validity_days: assignForm.validity_days
+        ...term
       })
       const result = batchAssignResult.value
       const successIds = new Set(result.subscriptions.map((subscription) => subscription.user_id))
@@ -1372,17 +1416,18 @@ const handleAssignSubscription = async () => {
       }
       return
     }
-    await adminAPI.subscriptions.assign({
-      user_id: assignForm.user_id!,
-      group_id: assignForm.group_id,
-      validity_days: assignForm.validity_days
-    })
+    if (canConvert && await offerIndefiniteConversion(userId, groupId)) return
+    await adminAPI.subscriptions.assign({ user_id: userId!, group_id: groupId, ...term })
     appStore.showSuccess(t('admin.subscriptions.subscriptionAssigned'))
     submitting.value = false
     closeAssignModal()
     loadSubscriptions()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.subscriptions.failedToAssign'))
+    const conflict = error?.reason === 'SUBSCRIPTION_ASSIGN_CONFLICT'
+    if (conflict && canConvert && error.metadata?.conflict_reason === 'validity_days_mismatch' &&
+      await offerIndefiniteConversion(userId, groupId)) return
+    appStore.showError(conflict ? t('admin.subscriptions.assignmentConflict')
+      : error.response?.data?.detail || t('admin.subscriptions.failedToAssign'))
     console.error('Error assigning subscription:', error)
   } finally {
     submitting.value = false
@@ -1427,6 +1472,23 @@ const handleExtendSubscription = async () => {
   } finally {
     submitting.value = false
   }
+}
+
+const confirmMakeIndefinite = async () => {
+  if (!makingIndefiniteSubscription.value || submitting.value) return
+  submitting.value = true
+  try {
+    await adminAPI.subscriptions.makeIndefinite(makingIndefiniteSubscription.value.id)
+  } catch (error: any) {
+    appStore.showError(error.response?.data?.message || t('admin.subscriptions.failedToMakeIndefinite'))
+    return
+  } finally {
+    submitting.value = false
+  }
+  if (showAssignModal.value) closeAssignModal()
+  makingIndefiniteSubscription.value = null
+  appStore.showSuccess(t('admin.subscriptions.indefiniteApplied'))
+  await loadSubscriptions()
 }
 
 const handleRevoke = (subscription: UserSubscription) => {

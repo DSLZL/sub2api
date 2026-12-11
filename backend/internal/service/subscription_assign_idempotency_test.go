@@ -275,6 +275,68 @@ func (s *subscriptionUserSubRepoStub) Update(_ context.Context, sub *UserSubscri
 	return nil
 }
 
+func TestMakeIndefinitePreservesSubscriptionAndRejectsDayAdjustments(t *testing.T) {
+	now := time.Now().UTC()
+	start := now.Add(-time.Hour)
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID: 10, UserID: 1001, GroupID: 1, Status: SubscriptionStatusActive,
+		StartsAt: start, ExpiresAt: now.AddDate(0, 0, 1), AssignedAt: start,
+		DailyWindowStart: &start, WeeklyWindowStart: &start, MonthlyWindowStart: &start,
+		DailyUsageUSD: 2, WeeklyUsageUSD: 3, MonthlyUsageUSD: 4,
+		Notes: "original grant",
+	})
+	svc := NewSubscriptionService(nil, subRepo, nil, nil, nil)
+	t.Cleanup(svc.Stop)
+	for range 2 {
+		got, err := svc.MakeIndefinite(context.Background(), 10)
+		require.NoError(t, err)
+		require.Equal(t, int64(10), got.ID)
+		require.True(t, got.IsActive())
+		require.Nil(t, got.ExpirationTime())
+		require.Equal(t, start, got.StartsAt)
+		require.Equal(t, start, got.AssignedAt)
+		require.Equal(t, &start, got.DailyWindowStart)
+		require.Equal(t, &start, got.WeeklyWindowStart)
+		require.Equal(t, &start, got.MonthlyWindowStart)
+		require.Equal(t, 2.0, got.DailyUsageUSD)
+		require.Equal(t, 3.0, got.WeeklyUsageUSD)
+		require.Equal(t, 4.0, got.MonthlyUsageUSD)
+		require.Equal(t, "original grant", got.Notes)
+	}
+
+	for _, days := range []int{30, -30} {
+		_, err := svc.ExtendSubscription(context.Background(), 10, days)
+		require.ErrorIs(t, err, ErrSubscriptionIndefinite)
+		result, err := svc.BulkSubscriptionAction(context.Background(), &BulkSubscriptionActionInput{
+			SubscriptionIDs: []int64{10}, Action: "extend", Days: days,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, result.FailedCount)
+	}
+}
+
+func TestAssignSubscriptionRenewExpiredAsIndefinite(t *testing.T) {
+	groupRepo := &subscriptionGroupRepoStub{group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription}}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID: 10, UserID: 1001, GroupID: 1, Status: SubscriptionStatusExpired,
+		StartsAt: time.Now().AddDate(0, 0, -60), ExpiresAt: time.Now().AddDate(0, 0, -30),
+		DailyUsageUSD: 2,
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+	t.Cleanup(svc.Stop)
+	got, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{UserID: 1001, GroupID: 1, NeverExpires: true})
+	require.NoError(t, err)
+	require.Equal(t, int64(10), got.ID)
+	require.True(t, got.IsActive())
+	require.Nil(t, got.ExpirationTime())
+	require.Zero(t, got.DailyUsageUSD)
+
+	_, _, err = svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{UserID: 1001, GroupID: 1, ValidityDays: 30})
+	require.ErrorIs(t, err, ErrSubscriptionIndefinite)
+}
+
 func TestAssignSubscriptionReuseWhenSemanticsMatch(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
 	groupRepo := &subscriptionGroupRepoStub{

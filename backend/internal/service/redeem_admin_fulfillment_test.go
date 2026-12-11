@@ -10,6 +10,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRedeemSubscriptionDaysRejectsIndefiniteSubscription(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	userID, groupID, otherGroupID := int64(42), int64(7), int64(8)
+	subs := newSubscriptionUserSubRepoStub()
+	subs.seed(&UserSubscription{UserID: userID, GroupID: groupID, Status: SubscriptionStatusActive, NeverExpires: true})
+	groups := &subscriptionGroupRepoStub{group: &Group{Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription}}
+	codes := []*RedeemCode{
+		{ID: 101, Code: "ADD", Type: RedeemTypeSubscription, Status: StatusUnused, GroupID: &groupID, ValidityDays: 30},
+		{ID: 102, Code: "REMOVE", Type: RedeemTypeSubscription, Status: StatusUnused, GroupID: &groupID, ValidityDays: -30},
+		{ID: 103, Code: "OTHER", Type: RedeemTypeSubscription, Status: StatusUnused, GroupID: &otherGroupID, ValidityDays: 30},
+	}
+	redeemRepo := &paymentOrderLifecycleRedeemRepo{codesByCode: make(map[string]*RedeemCode)}
+	for _, code := range codes {
+		redeemRepo.codesByCode[code.Code] = code
+	}
+	userRepo := &mockUserRepo{getByIDUser: &User{ID: userID}}
+	svc := NewRedeemService(redeemRepo, userRepo, NewSubscriptionService(groups, subs, nil, client, nil), nil, nil, client, nil, nil)
+
+	for _, code := range codes[:2] {
+		_, err := svc.Redeem(ctx, userID, code.Code)
+		require.ErrorIs(t, err, ErrSubscriptionIndefinite)
+		require.Equal(t, StatusUnused, redeemRepo.codesByCode[code.Code].Status)
+	}
+
+	redeemed, err := svc.Redeem(ctx, userID, codes[2].Code)
+	require.NoError(t, err)
+	require.Equal(t, StatusUsed, redeemed.Status)
+	otherSub, err := subs.GetByUserIDAndGroupID(ctx, userID, otherGroupID)
+	require.NoError(t, err)
+	require.False(t, otherSub.NeverExpires)
+}
+
 func TestAdminFulfillmentBypassesLimitAndKeepsRedeemAffiliate(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)

@@ -566,6 +566,137 @@ func TestFinishRefundSuccessStatusesFinalize(t *testing.T) {
 	}
 }
 
+type refundSubscriptionRepo struct {
+	*subscriptionUserSubRepoStub
+}
+
+func (r *refundSubscriptionRepo) GetActiveByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
+	return r.GetByUserIDAndGroupID(ctx, userID, groupID)
+}
+
+func (r *refundSubscriptionRepo) ExtendExpiry(ctx context.Context, id int64, expiresAt time.Time) error {
+	sub, err := r.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	sub.ExpiresAt = expiresAt
+	return r.Update(ctx, sub)
+}
+
+type subscriptionRefundTestProvider struct {
+	refundQueryProviderTestDouble
+	refund func(payment.RefundRequest) *payment.RefundResponse
+}
+
+func (p *subscriptionRefundTestProvider) Refund(_ context.Context, req payment.RefundRequest) (*payment.RefundResponse, error) {
+	return p.refund(req), nil
+}
+
+func TestSubscriptionRefundPreservesIndefiniteEntitlement(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		convert       string
+		refundStatus  string
+		queryStatus   string
+		wantStatus    string
+		unfulfilled   bool
+		wantDeduction int
+	}{
+		{name: "already indefinite", convert: "before preparation", refundStatus: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded},
+		{name: "conversion after preparation", convert: "after preparation", refundStatus: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded},
+		{name: "gateway failure after conversion", convert: "during provider call", refundStatus: payment.ProviderStatusFailed, wantStatus: OrderStatusCompleted},
+		{name: "pending refund then success", convert: "after pending", refundStatus: payment.ProviderStatusPending, queryStatus: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded, wantDeduction: 30},
+		{name: "pending refund then failure", convert: "after pending", refundStatus: payment.ProviderStatusPending, queryStatus: payment.ProviderStatusFailed, wantStatus: OrderStatusRefundFailed},
+		{name: "unfulfilled order with a replacement entitlement", unfulfilled: true, refundStatus: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+			order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusCompleted, time.Now())
+			inst, err := client.PaymentProviderInstance.Create().
+				SetProviderKey(payment.TypeAlipay).SetName("refund test").
+				SetConfig("{}").SetSupportedTypes("alipay").
+				SetEnabled(true).SetRefundEnabled(true).Save(ctx)
+			require.NoError(t, err)
+			update := client.PaymentOrder.UpdateOneID(order.ID).SetProviderInstanceID(strconv.FormatInt(inst.ID, 10))
+			if tc.unfulfilled {
+				update.SetStatus(OrderStatusRefundRequested).SetRefundRequestedBy("system").SetRefundRequestReason(unfulfilledIndefiniteSubscriptionRefundReason)
+			}
+			order, err = update.Save(ctx)
+			require.NoError(t, err)
+
+			expiresAt := time.Now().Add(60 * 24 * time.Hour)
+			subRepo := &refundSubscriptionRepo{subscriptionUserSubRepoStub: newSubscriptionUserSubRepoStub()}
+			subRepo.seed(&UserSubscription{
+				ID: 99, UserID: order.UserID, GroupID: *order.SubscriptionGroupID, Status: SubscriptionStatusActive,
+				ExpiresAt: expiresAt, DailyUsageUSD: 2.5, WeeklyUsageUSD: 3.5, MonthlyUsageUSD: 4.5,
+			})
+			subSvc := NewSubscriptionService(nil, subRepo, nil, nil, nil)
+			convert := func() {
+				_, err := subSvc.MakeIndefinite(ctx, 99)
+				require.NoError(t, err)
+			}
+			if tc.convert == "before preparation" {
+				convert()
+			}
+			paidRefunds := 0
+			defer replacePaymentProviderFactoryForTest(t, &subscriptionRefundTestProvider{
+				refundQueryProviderTestDouble: refundQueryProviderTestDouble{
+					refundResponse: &payment.RefundResponse{Status: tc.queryStatus},
+				},
+				refund: func(req payment.RefundRequest) *payment.RefundResponse {
+					paidRefunds++
+					require.Equal(t, order.PaymentTradeNo, req.TradeNo)
+					require.Equal(t, "80.00", req.Amount)
+					if tc.convert == "during provider call" {
+						convert()
+					}
+					return &payment.RefundResponse{Status: tc.refundStatus, RefundID: "rf_subscription_test"}
+				},
+			})()
+			svc := &PaymentService{entClient: client, subscriptionSvc: subSvc, loadBalancer: &captureLoadBalancer{}}
+
+			plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, true)
+			require.NoError(t, err)
+			require.Nil(t, early)
+			if tc.convert == "after preparation" {
+				require.Equal(t, 30, plan.SubDaysToDeduct)
+				convert()
+			}
+			result, err := svc.ExecuteRefund(ctx, plan)
+			require.NoError(t, err)
+			if tc.refundStatus == payment.ProviderStatusPending {
+				current, err := client.PaymentOrder.Get(ctx, order.ID)
+				require.NoError(t, err)
+				require.Equal(t, OrderStatusRefundPending, current.Status)
+				convert()
+				result, err = svc.QueryAndFinalizeRefund(ctx, order.ID)
+				require.NoError(t, err)
+				_, err = svc.QueryAndFinalizeRefund(ctx, order.ID)
+				require.Error(t, err)
+			}
+			require.Equal(t, 1, paidRefunds)
+			require.Equal(t, tc.wantStatus == OrderStatusRefunded, result.Success)
+			require.Equal(t, tc.wantDeduction, result.SubDaysDeducted)
+			current, err := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, current.Status)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "REFUND_ROLLBACK_FAILED"))
+
+			sub, err := subRepo.GetByID(ctx, 99)
+			require.NoError(t, err)
+			require.Equal(t, SubscriptionStatusActive, sub.Status)
+			require.Equal(t, !tc.unfulfilled, sub.NeverExpires)
+			if tc.unfulfilled {
+				require.Equal(t, expiresAt, sub.ExpiresAt)
+			} else {
+				require.Nil(t, sub.ExpirationTime())
+			}
+			require.Equal(t, [3]float64{2.5, 3.5, 4.5}, [3]float64{sub.DailyUsageUSD, sub.WeeklyUsageUSD, sub.MonthlyUsageUSD})
+		})
+	}
+}
+
 func TestQueryAndFinalizeRefundFinalizesProviderStatuses(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

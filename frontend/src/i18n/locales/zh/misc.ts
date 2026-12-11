@@ -123,7 +123,7 @@ export default {
     },
     usage: '用量',
     expires: '到期时间',
-    noExpiration: '无到期时间',
+    noExpiration: '无限期',
     unlimited: '无限制',
     unlimitedDesc: '该订阅无用量限制',
     daily: '每日',

@@ -37,6 +37,41 @@ func TestValidateOrderInputKeepsBalanceDisabledSwitch(t *testing.T) {
 	require.Nil(t, plan)
 }
 
+func TestCreateSubscriptionOrderRejectsIndefiniteSubscription(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	subs := newSubscriptionUserSubRepoStub()
+	subs.seed(&UserSubscription{UserID: 42, GroupID: 7, Status: SubscriptionStatusActive, NeverExpires: true})
+	groups := &subscriptionGroupRepoStub{group: &Group{Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription}}
+	svc := &PaymentService{
+		entClient:       client,
+		groupRepo:       groups,
+		subscriptionSvc: NewSubscriptionService(groups, subs, nil, client, nil),
+		configService: NewPaymentConfigService(client, &paymentFulfillmentSettingRepoStub{
+			values: map[string]string{SettingPaymentEnabled: "true"},
+		}, nil),
+	}
+	plan, err := client.SubscriptionPlan.Create().SetGroupID(7).SetName("Monthly").SetPrice(10).Save(ctx)
+	require.NoError(t, err)
+	req := CreateOrderRequest{UserID: 42, PlanID: plan.ID, OrderType: payment.OrderTypeSubscription}
+
+	resp, err := svc.CreateOrder(ctx, req)
+
+	require.ErrorIs(t, err, ErrSubscriptionIndefinite)
+	require.Nil(t, resp)
+	// Recheck at order creation if the entitlement converted after validation.
+	_, err = svc.createOrderInTx(ctx, req, &User{ID: 42}, plan, &PaymentConfig{}, 10, 10, 0, 10, 0, nil)
+	require.ErrorIs(t, err, ErrSubscriptionIndefinite)
+	require.Zero(t, client.PaymentOrder.Query().CountX(ctx))
+
+	otherPlan, err := client.SubscriptionPlan.Create().SetGroupID(8).SetName("Other monthly").SetPrice(10).Save(ctx)
+	require.NoError(t, err)
+	req.PlanID = otherPlan.ID
+	allowed, err := svc.validateSubOrder(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, otherPlan.ID, allowed.ID)
+}
+
 func TestFulfillmentRejectsUnknownOrderType(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)

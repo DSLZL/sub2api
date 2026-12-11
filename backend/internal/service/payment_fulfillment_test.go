@@ -1003,6 +1003,66 @@ func TestExecuteBalanceFulfillmentRejectsCodeUsedByAnotherUser(t *testing.T) {
 	require.Nil(t, reloaded.CompletedAt)
 }
 
+type paymentFulfillmentSubscriptionLockRepo struct {
+	*subscriptionUserSubRepoStub
+	beforeLock func()
+}
+
+func (r *paymentFulfillmentSubscriptionLockRepo) GetByIDForUpdate(ctx context.Context, id int64) (*UserSubscription, error) {
+	if beforeLock := r.beforeLock; beforeLock != nil {
+		r.beforeLock = nil
+		beforeLock()
+	}
+	return r.subscriptionUserSubRepoStub.GetByIDForUpdate(ctx, id)
+}
+
+func TestLateSubscriptionPaymentNeedsRefundWhenConversionWins(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusExpired, time.Now())
+	subRepo := &paymentFulfillmentSubscriptionLockRepo{subscriptionUserSubRepoStub: newSubscriptionUserSubRepoStub()}
+	subRepo.seed(&UserSubscription{
+		ID: 99, UserID: order.UserID, GroupID: *order.SubscriptionGroupID,
+		Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour), DailyUsageUSD: 2.5,
+	})
+	groups := &subscriptionGroupRepoStub{group: &Group{Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription}}
+	svc := &PaymentService{
+		entClient:       client,
+		groupRepo:       groups,
+		subscriptionSvc: NewSubscriptionService(groups, subRepo, nil, nil, nil),
+	}
+	subRepo.beforeLock = func() {
+		_, err := svc.subscriptionSvc.MakeIndefinite(ctx, 99)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, svc.toPaid(ctx, order, "late-trade", order.PayAmount, "test"))
+	require.NoError(t, svc.toPaid(ctx, order, "late-trade", order.PayAmount, "test"))
+
+	current, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundRequested, current.Status)
+	require.Equal(t, "late-trade", current.PaymentTradeNo)
+	require.NotNil(t, current.PaidAt)
+	require.NotNil(t, current.RefundRequestedAt)
+	require.Equal(t, "system", *current.RefundRequestedBy)
+	require.Equal(t, unfulfilledIndefiniteSubscriptionRefundReason, *current.RefundRequestReason)
+	require.Equal(t, order.Amount, current.RefundAmount)
+	require.Nil(t, current.CompletedAt)
+
+	actions, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10))).
+		Select(paymentauditlog.FieldAction).Strings(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"ORDER_RECOVERED", "ORDER_PAID", "REFUND_REQUESTED"}, actions)
+	sub, err := subRepo.GetByID(ctx, 99)
+	require.NoError(t, err)
+	require.True(t, sub.NeverExpires)
+	require.Equal(t, 2.5, sub.DailyUsageUSD)
+	require.Empty(t, sub.Notes)
+}
+
 func TestExecuteSubscriptionFulfillmentRecoversCommittedAssignmentWithoutExtendingAgain(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
@@ -1042,8 +1102,9 @@ func TestExecuteSubscriptionFulfillmentRecoversCommittedAssignmentWithoutExtendi
 	require.NoError(t, err)
 	require.Equal(t, 1, assignmentAuditCount)
 
-	// Simulate another stale recovery attempt after completion. The durable audit
-	// must make replay a no-op for the subscription entitlement.
+	_, err = svc.subscriptionSvc.MakeIndefinite(ctx, 99)
+	require.NoError(t, err)
+	// The assignment audit must survive conversion before a stale worker retries.
 	_, err = client.PaymentOrder.UpdateOneID(order.ID).
 		SetStatus(OrderStatusRecharging).
 		SetUpdatedAt(staleAt).
@@ -1051,7 +1112,12 @@ func TestExecuteSubscriptionFulfillmentRecoversCommittedAssignmentWithoutExtendi
 		Save(ctx)
 	require.NoError(t, err)
 	require.NoError(t, svc.ExecuteSubscriptionFulfillment(ctx, order.ID))
-	assertPaymentSubscriptionExpiry(t, subRepo, order, expiresAt)
+	sub, err := subRepo.GetByID(ctx, 99)
+	require.NoError(t, err)
+	require.True(t, sub.NeverExpires)
+	current, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, current.Status)
 
 	assignmentAuditCount, err = client.PaymentAuditLog.Query().
 		Where(

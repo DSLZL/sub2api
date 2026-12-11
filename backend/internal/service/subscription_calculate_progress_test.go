@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -33,11 +34,19 @@ func TestCalculateProgress_BasicFields(t *testing.T) {
 
 	assert.Equal(t, int64(100), progress.ID)
 	assert.Equal(t, "Premium", progress.GroupName)
-	assert.Equal(t, sub.ExpiresAt, progress.ExpiresAt)
-	assert.Equal(t, 30, progress.ExpiresInDays)
+	assert.Equal(t, sub.ExpirationTime(), progress.ExpiresAt)
+	require.NotNil(t, progress.ExpiresInDays)
+	assert.Equal(t, 30, *progress.ExpiresInDays)
 	assert.Nil(t, progress.Daily, "无日限额时 Daily 应为 nil")
 	assert.Nil(t, progress.Weekly, "无周限额时 Weekly 应为 nil")
 	assert.Nil(t, progress.Monthly, "无月限额时 Monthly 应为 nil")
+}
+
+func TestCalculateProgress_IndefiniteExpirationSerializesAsNull(t *testing.T) {
+	progress := newTestSubscriptionService().calculateProgress(&UserSubscription{NeverExpires: true}, &Group{})
+	body, err := json.Marshal(progress)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":0,"group_name":"","expires_at":null,"expires_in_days":null}`, string(body))
 }
 
 func TestCalculateProgress_DailyUsage(t *testing.T) {
@@ -254,7 +263,8 @@ func TestCalculateProgress_ExpiredSubscription(t *testing.T) {
 
 	progress := svc.calculateProgress(sub, group)
 
-	assert.Equal(t, 0, progress.ExpiresInDays, "过期订阅的剩余天数应为 0")
+	require.NotNil(t, progress.ExpiresInDays)
+	assert.Equal(t, 0, *progress.ExpiresInDays, "过期订阅的剩余天数应为 0")
 }
 
 func TestCalculateProgress_ResetsInSeconds_NotNegative(t *testing.T) {

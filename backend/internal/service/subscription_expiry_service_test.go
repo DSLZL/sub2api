@@ -174,6 +174,17 @@ func TestSubscriptionExpiryService_ExpiryReminderEnabledDefaultsToTrue(t *testin
 	require.True(t, svc.expiryReminderEnabled(context.Background()))
 }
 
+func TestSubscriptionExpiryService_IndefiniteTermDoesNotSendReminder(t *testing.T) {
+	svc := NewSubscriptionExpiryService(nil, time.Minute)
+	require.NotPanics(t, func() {
+		svc.sendExpiryReminderIfDue(context.Background(), &UserSubscription{
+			NeverExpires: true,
+			User:         &User{Email: "indefinite@test.com"},
+			Group:        &Group{},
+		})
+	})
+}
+
 func TestSubscriptionExpiryService_ExpiryReminderDisabledSkipsSubscriptionScan(t *testing.T) {
 	repo := &subscriptionExpiryRepoStub{}
 	settingRepo := &subscriptionExpirySettingRepoStub{

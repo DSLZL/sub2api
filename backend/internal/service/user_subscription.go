@@ -13,9 +13,10 @@ type UserSubscription struct {
 	UserID  int64
 	GroupID int64
 
-	StartsAt  time.Time
-	ExpiresAt time.Time
-	Status    string
+	StartsAt     time.Time
+	ExpiresAt    time.Time
+	NeverExpires bool
+	Status       string
 
 	DailyWindowStart   *time.Time
 	WeeklyWindowStart  *time.Time
@@ -38,12 +39,24 @@ type UserSubscription struct {
 	AssignedByUser *User
 }
 
+func (s *UserSubscription) ExpirationTime() *time.Time {
+	if s.NeverExpires {
+		return nil
+	}
+	expiresAt := s.ExpiresAt
+	return &expiresAt
+}
+
 func (s *UserSubscription) IsActive() bool {
-	return s.Status == SubscriptionStatusActive && time.Now().Before(s.ExpiresAt)
+	return s.Status == SubscriptionStatusActive && s.hasTimeRemaining(time.Now())
+}
+
+func (s *UserSubscription) hasTimeRemaining(now time.Time) bool {
+	return s.NeverExpires || s.ExpiresAt.After(now)
 }
 
 func (s *UserSubscription) IsExpired() bool {
-	return time.Now().After(s.ExpiresAt)
+	return !s.NeverExpires && time.Now().After(s.ExpiresAt)
 }
 
 func (s *UserSubscription) DaysRemaining() int {
@@ -51,6 +64,9 @@ func (s *UserSubscription) DaysRemaining() int {
 }
 
 func (s *UserSubscription) daysRemainingAt(now time.Time) int {
+	if s.NeverExpires {
+		return 0
+	}
 	remaining := s.ExpiresAt.Sub(now)
 	if remaining <= 0 {
 		return 0
@@ -68,7 +84,7 @@ func (s *UserSubscription) IsWindowActivated() bool {
 }
 
 func (s *UserSubscription) HasOneTimeDailyQuota() bool {
-	if s == nil || s.StartsAt.IsZero() || s.ExpiresAt.IsZero() {
+	if s == nil || s.NeverExpires || s.StartsAt.IsZero() || s.ExpiresAt.IsZero() {
 		return false
 	}
 	return !s.ExpiresAt.After(s.StartsAt.AddDate(0, 0, 1))
@@ -163,14 +179,16 @@ func (s *UserSubscription) automaticWindowStartAt(previous *time.Time, period ti
 
 	anchor := s.windowResetAnchor(*previous)
 	next := anchor.Add(period)
-	if now.Before(next) || !next.Before(s.ExpiresAt) {
+	if now.Before(next) || !s.hasTimeRemaining(next) {
 		return time.Time{}, false
 	}
 
 	periods := now.Sub(anchor) / period
-	lastPeriodBeforeExpiry := (s.ExpiresAt.Sub(anchor) - 1) / period
-	if periods > lastPeriodBeforeExpiry {
-		periods = lastPeriodBeforeExpiry
+	if !s.NeverExpires {
+		lastPeriodBeforeExpiry := (s.ExpiresAt.Sub(anchor) - 1) / period
+		if periods > lastPeriodBeforeExpiry {
+			periods = lastPeriodBeforeExpiry
+		}
 	}
 	return anchor.Add(periods * period), true
 }

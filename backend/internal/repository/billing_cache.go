@@ -52,6 +52,7 @@ func billingSubKey(userID, groupID int64) string {
 const (
 	subFieldStatus       = "status"
 	subFieldExpiresAt    = "expires_at"
+	subFieldNeverExpires = "never_expires"
 	subFieldDailyUsage   = "daily_usage"
 	subFieldWeeklyUsage  = "weekly_usage"
 	subFieldMonthlyUsage = "monthly_usage"
@@ -193,11 +194,13 @@ func (c *billingCache) parseSubscriptionCache(data map[string]string) (*service.
 		return nil, errors.New("invalid cache: missing status")
 	}
 
-	if expiresStr, ok := data[subFieldExpiresAt]; ok {
-		expiresAt, err := strconv.ParseInt(expiresStr, 10, 64)
-		if err == nil {
-			result.ExpiresAt = time.Unix(expiresAt, 0)
+	result.NeverExpires = data[subFieldNeverExpires] == "true"
+	if !result.NeverExpires {
+		expiresAt, err := strconv.ParseInt(data[subFieldExpiresAt], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid cache expiration: %w", err)
 		}
+		result.ExpiresAt = time.Unix(expiresAt, 0)
 	}
 
 	if dailyStr, ok := data[subFieldDailyUsage]; ok {
@@ -229,6 +232,7 @@ func (c *billingCache) SetSubscriptionCache(ctx context.Context, userID, groupID
 	fields := map[string]any{
 		subFieldStatus:       data.Status,
 		subFieldExpiresAt:    data.ExpiresAt.Unix(),
+		subFieldNeverExpires: strconv.FormatBool(data.NeverExpires),
 		subFieldDailyUsage:   data.DailyUsage,
 		subFieldWeeklyUsage:  data.WeeklyUsage,
 		subFieldMonthlyUsage: data.MonthlyUsage,

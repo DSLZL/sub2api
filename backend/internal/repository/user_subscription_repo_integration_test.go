@@ -105,6 +105,66 @@ func (s *UserSubscriptionRepoSuite) TestCreate() {
 	s.Require().Equal(sub.GroupID, got.GroupID)
 }
 
+func (s *UserSubscriptionRepoSuite) TestIndefiniteTermRoundTrip() {
+	user := s.mustCreateUser("indefinite-term@test.com", service.RoleUser)
+	indefiniteGroup := s.mustCreateGroup("indefinite-term")
+	finiteGroup := s.mustCreateGroup("legacy-finite-term")
+	indefinite := &service.UserSubscription{UserID: user.ID, GroupID: indefiniteGroup.ID, NeverExpires: true}
+	s.Require().NoError(s.repo.Create(s.ctx, indefinite))
+	read, err := s.repo.GetByID(s.ctx, indefinite.ID)
+	s.Require().NoError(err)
+	s.Require().True(read.NeverExpires)
+	s.Require().Nil(read.ExpirationTime())
+	stored, err := s.client.UserSubscription.Get(s.ctx, indefinite.ID)
+	s.Require().NoError(err)
+	s.Require().Nil(stored.ExpiresAt)
+
+	legacy := s.mustCreateSubscription(user.ID, finiteGroup.ID, func(builder *dbent.UserSubscriptionCreate) {
+		builder.SetExpiresAt(service.MaxExpiresAt)
+	})
+	read, err = s.repo.GetByID(s.ctx, legacy.ID)
+	s.Require().NoError(err)
+	s.Require().False(read.NeverExpires)
+	s.Require().WithinDuration(service.MaxExpiresAt, read.ExpiresAt, time.Microsecond)
+	read.NeverExpires = true
+	s.Require().NoError(s.repo.Update(s.ctx, read))
+	stored, err = s.client.UserSubscription.Get(s.ctx, legacy.ID)
+	s.Require().NoError(err)
+	s.Require().Nil(stored.ExpiresAt)
+}
+
+func (s *UserSubscriptionRepoSuite) TestIndefiniteTermRemainsActive() {
+	user := s.mustCreateUser("indefinite-active@test.com", service.RoleUser)
+	activeGroup := s.mustCreateGroup("indefinite-active")
+	expiredGroup := s.mustCreateGroup("finite-expired")
+	indefinite := &service.UserSubscription{UserID: user.ID, GroupID: activeGroup.ID, NeverExpires: true}
+	s.Require().NoError(s.repo.Create(s.ctx, indefinite))
+	expired := s.mustCreateSubscription(user.ID, expiredGroup.ID, func(builder *dbent.UserSubscriptionCreate) {
+		builder.SetExpiresAt(time.Now().Add(-time.Minute))
+	})
+
+	active, err := s.repo.GetActiveByUserIDAndGroupID(s.ctx, user.ID, activeGroup.ID)
+	s.Require().NoError(err)
+	s.Require().True(active.IsActive())
+	activeSubs, err := s.repo.ListActiveByUserID(s.ctx, user.ID)
+	s.Require().NoError(err)
+	s.Require().Len(activeSubs, 1)
+	s.Require().Equal(indefinite.ID, activeSubs[0].ID)
+	listed, _, err := s.repo.List(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, &user.ID, nil, service.SubscriptionStatusActive, "", "", "")
+	s.Require().NoError(err)
+	s.Require().Len(listed, 1)
+	s.Require().Equal(indefinite.ID, listed[0].ID)
+	affected, err := s.repo.BatchUpdateExpiredStatus(s.ctx)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), affected)
+	persisted, err := s.repo.GetByID(s.ctx, expired.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(service.SubscriptionStatusExpired, persisted.Status)
+	persisted, err = s.repo.GetByID(s.ctx, indefinite.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(service.SubscriptionStatusActive, persisted.Status)
+}
+
 func (s *UserSubscriptionRepoSuite) TestGetByID_WithPreloads() {
 	user := s.mustCreateUser("preload@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-preload")

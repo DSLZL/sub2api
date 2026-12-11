@@ -130,6 +130,38 @@ func (s *BillingCacheSuite) TestUserBalance() {
 	}
 }
 
+func (s *BillingCacheSuite) TestIndefiniteSubscriptionCache() {
+	ctx := context.Background()
+	const userID, groupID = int64(901), int64(902)
+	key := billingSubKey(userID, groupID)
+	cache := NewBillingCache(s.rdb)
+	expiresAt := time.Now().Add(time.Hour).Truncate(time.Second)
+	require.NoError(s.T(), s.rdb.HSet(ctx, key,
+		subFieldStatus, service.SubscriptionStatusActive, subFieldExpiresAt, expiresAt.Unix(),
+	).Err())
+	legacy, err := cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.NoError(s.T(), err)
+	require.False(s.T(), legacy.NeverExpires)
+	require.True(s.T(), expiresAt.Equal(legacy.ExpiresAt))
+
+	indefinite := &service.SubscriptionCacheData{Status: service.SubscriptionStatusActive, NeverExpires: true, DailyUsage: 2}
+	require.NoError(s.T(), cache.SetSubscriptionCache(ctx, userID, groupID, indefinite))
+	got, err := cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.NoError(s.T(), err)
+	require.True(s.T(), got.NeverExpires)
+	require.True(s.T(), got.ExpiresAt.IsZero())
+	require.Equal(s.T(), 2.0, got.DailyUsage)
+
+	require.NoError(s.T(), cache.SetSubscriptionCache(ctx, userID, groupID, legacy))
+	got, err = cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.NoError(s.T(), err)
+	require.False(s.T(), got.NeverExpires)
+	require.True(s.T(), expiresAt.Equal(got.ExpiresAt))
+	require.NoError(s.T(), s.rdb.HSet(ctx, key, subFieldExpiresAt, "invalid").Err())
+	_, err = cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.Error(s.T(), err)
+}
+
 func (s *BillingCacheSuite) TestSubscriptionCache() {
 	tests := []struct {
 		name string

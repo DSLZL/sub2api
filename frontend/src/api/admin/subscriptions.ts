@@ -150,6 +150,11 @@ export async function extend(
   return data
 }
 
+export async function makeIndefinite(id: number): Promise<UserSubscription> {
+  const { data } = await apiClient.post<UserSubscription>(`/admin/subscriptions/${id}/make-indefinite`)
+  return data
+}
+
 /**
  * Revoke subscription
  * @param id - Subscription ID
@@ -237,6 +242,7 @@ export const subscriptionsAPI = {
   bulkAssign,
   bulkAction,
   extend,
+  makeIndefinite,
   revoke,
   restore,
   resetQuota,

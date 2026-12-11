@@ -533,7 +533,7 @@ func (s *PaymentService) sendSubscriptionPurchaseSuccessNotification(ctx context
 			}
 		}
 		if s.subscriptionSvc != nil {
-			if sub, err := s.subscriptionSvc.GetActiveSubscription(ctx, o.UserID, *o.SubscriptionGroupID); err == nil && sub != nil {
+			if sub, err := s.subscriptionSvc.GetActiveSubscription(ctx, o.UserID, *o.SubscriptionGroupID); err == nil && sub != nil && !sub.NeverExpires {
 				variables["expiry_time"] = sub.ExpiresAt.Format("2006-01-02 15:04")
 			}
 		}
@@ -581,13 +581,11 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 }
 
 func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
-	gid := *o.SubscriptionGroupID
-	days := *o.SubscriptionDays
-	g, err := s.groupRepo.GetByID(ctx, gid)
-	if err != nil || g.Status != payment.EntityStatusActive {
-		return fmt.Errorf("group %d no longer exists or inactive", gid)
+	refundRequired, err := s.ensurePaymentSubscriptionAssigned(ctx, o, lease)
+	if errors.Is(err, ErrSubscriptionAlreadyExists) {
+		refundRequired, err = s.ensurePaymentSubscriptionAssigned(ctx, o, lease)
 	}
-	if err := s.ensurePaymentSubscriptionAssigned(ctx, o, gid, days); err != nil {
+	if err != nil || refundRequired {
 		return err
 	}
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
@@ -596,42 +594,57 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	return s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS")
 }
 
-func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *dbent.PaymentOrder, groupID int64, days int) error {
+func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) (bool, error) {
 	if s.subscriptionSvc == nil {
-		return errors.New("subscription service is unavailable")
+		return false, errors.New("subscription service is unavailable")
 	}
 
 	tx, err := s.entClient.Tx(ctx)
 	if err != nil {
-		return fmt.Errorf("begin subscription fulfillment tx: %w", err)
+		return false, fmt.Errorf("begin subscription fulfillment tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	groupID, days := *o.SubscriptionGroupID, *o.SubscriptionDays
 	txCtx := dbent.NewTxContext(ctx, tx)
 	txClient := tx.Client()
 	alreadyAssigned, err := hasPaymentSubscriptionAssignmentAudit(txCtx, txClient, o.ID)
 	if err != nil {
-		return fmt.Errorf("check subscription assignment audit: %w", err)
+		return false, fmt.Errorf("check subscription assignment audit: %w", err)
 	}
 
 	recoveredFromNote := false
 	if !alreadyAssigned {
 		orderNote := paymentSubscriptionOrderNote(o.ID)
-		existing, lookupErr := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
+		repo := s.subscriptionSvc.userSubRepo
+		existing, lookupErr := repo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
+		if lookupErr == nil && existing != nil {
+			existing, lookupErr = repo.GetByIDForUpdate(txCtx, existing.ID)
+		}
 		switch {
 		case lookupErr == nil && existing != nil && hasPaymentSubscriptionOrderNote(existing.Notes, orderNote):
 			recoveredFromNote = true
 		case lookupErr != nil && !errors.Is(lookupErr, ErrSubscriptionNotFound):
-			return fmt.Errorf("check existing subscription assignment: %w", lookupErr)
+			return false, fmt.Errorf("check existing subscription assignment: %w", lookupErr)
+		case lookupErr == nil && existing != nil && existing.NeverExpires:
+			return true, requestUnfulfilledSubscriptionRefund(txCtx, tx, o, lease)
 		default:
-			if _, _, err := s.subscriptionSvc.assignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
+			group, err := s.groupRepo.GetByID(txCtx, groupID)
+			if err != nil || group == nil || group.Status != payment.EntityStatusActive {
+				return false, fmt.Errorf("group %d no longer exists or inactive", groupID)
+			}
+			_, _, err = s.subscriptionSvc.assignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
 				UserID:       o.UserID,
 				GroupID:      groupID,
 				ValidityDays: days,
 				AssignedBy:   0,
 				Notes:        orderNote,
-			}, true); err != nil {
-				return fmt.Errorf("assign subscription: %w", err)
+			}, true)
+			if errors.Is(err, ErrSubscriptionIndefinite) {
+				return true, requestUnfulfilledSubscriptionRefund(txCtx, tx, o, lease)
+			}
+			if err != nil {
+				return false, fmt.Errorf("assign subscription: %w", err)
 			}
 		}
 
@@ -650,24 +663,56 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 				_ = tx.Rollback()
 				claimed, checkErr := hasPaymentSubscriptionAssignmentAudit(ctx, s.entClient, o.ID)
 				if checkErr == nil && claimed {
-					return s.subscriptionSvc.invalidateSubscriptionCaches(o.UserID, groupID)
+					return false, s.subscriptionSvc.invalidateSubscriptionCaches(o.UserID, groupID)
 				}
 			}
-			return fmt.Errorf("record subscription assignment audit: %w", err)
+			return false, fmt.Errorf("record subscription assignment audit: %w", err)
 		}
 	} else {
 		slog.Info("subscription already assigned for order, skipping", "orderID", o.ID, "groupID", groupID)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit subscription fulfillment tx: %w", err)
+		return false, fmt.Errorf("commit subscription fulfillment tx: %w", err)
 	}
 	// Assignment cache invalidation is deferred while this transaction is open,
 	// then performed synchronously against the committed subscription.
 	if err := s.subscriptionSvc.invalidateSubscriptionCaches(o.UserID, groupID); err != nil {
-		return fmt.Errorf("invalidate subscription cache after fulfillment: %w", err)
+		return false, fmt.Errorf("invalidate subscription cache after fulfillment: %w", err)
 	}
-	return nil
+	return false, nil
+}
+
+const unfulfilledIndefiniteSubscriptionRefundReason = "The subscription became indefinite before this order was fulfilled."
+
+func requestUnfulfilledSubscriptionRefund(ctx context.Context, tx *dbent.Tx, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
+	reason := unfulfilledIndefiniteSubscriptionRefundReason
+	updated, err := tx.PaymentOrder.Update().Where(
+		paymentorder.IDEQ(o.ID),
+		paymentorder.StatusEQ(OrderStatusRecharging),
+		paymentorder.UpdatedAtEQ(lease.version),
+	).SetStatus(OrderStatusRefundRequested).
+		SetRefundRequestedAt(time.Now()).
+		SetRefundRequestedBy("system").
+		SetRefundRequestReason(reason).
+		SetRefundAmount(o.Amount).
+		Save(ctx)
+	if err != nil {
+		return fmt.Errorf("request refund for unfulfilled subscription: %w", err)
+	}
+	if updated == 0 {
+		return infraerrors.Conflict("CONFLICT", "fulfillment lease was lost before requesting a refund")
+	}
+	detail, _ := json.Marshal(map[string]any{"amount": o.Amount, "reason": reason})
+	if _, err := tx.PaymentAuditLog.Create().
+		SetOrderID(strconv.FormatInt(o.ID, 10)).
+		SetAction("REFUND_REQUESTED").
+		SetDetail(string(detail)).
+		SetOperator("system").
+		Save(ctx); err != nil {
+		return fmt.Errorf("record refund request audit: %w", err)
+	}
+	return tx.Commit()
 }
 
 func hasPaymentSubscriptionAssignmentAudit(ctx context.Context, client *dbent.Client, orderID int64) (bool, error) {
