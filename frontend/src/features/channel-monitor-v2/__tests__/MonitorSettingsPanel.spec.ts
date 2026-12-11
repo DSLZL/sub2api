@@ -41,6 +41,7 @@ function config(): MonitorConfig {
       { platform: 'custom-provider', enabled: true, models: ['custom-model'] },
     ],
     group_ids: [42],
+    visible_group_ids: null,
     ignored_error_categories: [],
     health_thresholds: {
       minimum_sample: 70, warning_error_rate: 0.1, critical_error_rate: 0.3,
@@ -72,6 +73,45 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.groups.mockResolvedValue([])
   mocks.updateConfig.mockImplementation(async (value) => JSON.parse(JSON.stringify(value)))
+})
+
+it('persists displayed group names independently from monitored groups', async () => {
+  mocks.groups.mockResolvedValue([
+    { id: 42, name: 'A', platform: 'openai' },
+    { id: 43, name: 'B', platform: 'openai' },
+  ])
+  const wrapper = await panel()
+  await wrapper.get('input[name=custom_group_visibility]').setValue(true)
+  await wrapper.get('input[name=visible_group_ids][value="42"]').setValue(true)
+  await wrapper.get('input[name=group_ids][value="43"]').setValue(true)
+  await button(wrapper, 'save').trigger('click')
+  await flushPromises()
+  expect(mocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({
+    group_ids: [42, 43],
+    visible_group_ids: [42],
+  }))
+  const saved = await mocks.updateConfig.mock.results[0].value
+  wrapper.unmount()
+
+  mocks.groups.mockResolvedValue([
+    { id: 42, name: 'A', platform: 'openai' },
+    { id: 43, name: 'B', platform: 'openai' },
+    { id: 44, name: 'New group', platform: 'openai' },
+  ])
+  const reloaded = await panel(saved)
+  const checked = (id: number) => reloaded.get<HTMLInputElement>('input[name=visible_group_ids][value="' + id + '"]').element.checked
+  expect(checked(42)).toBe(true)
+  expect(checked(43)).toBe(false)
+  expect(checked(44)).toBe(false)
+  await reloaded.get('input[name=visible_group_ids][value="42"]').setValue(false)
+  await button(reloaded, 'save').trigger('click')
+  await flushPromises()
+  expect(mocks.updateConfig).toHaveBeenLastCalledWith(expect.objectContaining({ visible_group_ids: [] }))
+  await reloaded.get('input[name=custom_group_visibility]').setValue(false)
+  await button(reloaded, 'save').trigger('click')
+  await flushPromises()
+  expect(mocks.updateConfig).toHaveBeenLastCalledWith(expect.objectContaining({ visible_group_ids: null }))
+  reloaded.unmount()
 })
 
 describe('MonitorSettingsPanel platform configuration', () => {

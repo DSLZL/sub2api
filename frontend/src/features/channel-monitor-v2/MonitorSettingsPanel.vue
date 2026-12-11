@@ -155,21 +155,46 @@
           </button>
         </div>
         <div class="max-h-[min(40vh,280px)] overflow-y-auto px-3 py-2 sm:px-4">
+          <label class="flex items-center gap-2 px-3 py-2 text-sm">
+            <input
+              type="checkbox"
+              name="custom_group_visibility"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600"
+              :checked="draft.visible_group_ids != null"
+              @change="draft.visible_group_ids = draft.visible_group_ids == null ? [] : null"
+            />
+            {{ t('channelMonitorV2.settings.customGroupVisibility') }}
+          </label>
           <div class="grid grid-cols-1 gap-1 sm:grid-cols-2">
-            <label
+            <div
               v-for="group in groups"
               :key="group.id"
-              class="flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition hover:bg-gray-50 dark:hover:bg-dark-800/60"
+              class="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition hover:bg-gray-50 dark:hover:bg-dark-800/60"
             >
-              <input
-                type="checkbox"
-                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500/40"
-                :checked="draft.group_ids.includes(group.id)"
-                @change="toggleGroup(group.id)"
-              />
-              <span class="min-w-0 flex-1 truncate font-medium text-gray-800 dark:text-gray-100">{{ group.name }}</span>
-              <small class="shrink-0 text-xs text-gray-400">{{ platformLabel(group.platform) }} · #{{ group.id }}</small>
-            </label>
+              <label class="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
+                <input
+                  type="checkbox"
+                  name="group_ids"
+                  class="h-4 w-4 shrink-0 rounded border-gray-300 text-primary-600 focus:ring-primary-500/40"
+                  :value="group.id"
+                  :checked="draft.group_ids.includes(group.id)"
+                  @change="toggleGroup(group.id)"
+                />
+                <span class="min-w-0 flex-1 truncate font-medium text-gray-800 dark:text-gray-100">{{ group.name }}</span>
+                <small class="shrink-0 text-xs text-gray-400">{{ platformLabel(group.platform) }} · #{{ group.id }}</small>
+              </label>
+              <label v-if="draft.visible_group_ids != null" class="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs">
+                <input
+                  v-model="draft.visible_group_ids"
+                  type="checkbox"
+                  name="visible_group_ids"
+                  class="h-4 w-4 rounded border-gray-300 text-primary-600"
+                  :value="group.id"
+                  :aria-label="t('channelMonitorV2.settings.showGroupNameFor', { name: group.name })"
+                />
+                {{ t('channelMonitorV2.settings.showGroupName') }}
+              </label>
+            </div>
           </div>
           <p v-if="groups.length === 0" class="empty-state py-8 text-sm text-gray-400">{{ t('channelMonitorV2.settings.groupsEmpty') }}</p>
         </div>
@@ -432,6 +457,7 @@ function normalizeConfig(value: MonitorConfig): MonitorConfig {
   const ignored = value.ignored_error_categories
   return {
     ...value,
+    visible_group_ids: value.visible_group_ids == null ? null : [...value.visible_group_ids].sort((a, b) => a - b),
     health_thresholds: { ...defaultThresholds, ...(value.health_thresholds || {}) },
     // Preserve explicit empty arrays from the server (operator cleared all).
     ignored_error_categories: [

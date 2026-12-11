@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -43,14 +44,29 @@ func (h *ChannelMonitorV2Handler) GetConfig(c *gin.Context) {
 }
 
 func (h *ChannelMonitorV2Handler) UpdateConfig(c *gin.Context) {
-	var input service.ChannelMonitorV2Config
-	if err := c.ShouldBindJSON(&input); err != nil {
+	var request struct {
+		service.ChannelMonitorV2Config
+		VisibleGroupIDs json.RawMessage `json:"visible_group_ids"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
 		response.BadRequest(c, "invalid channel monitor v2 config")
 		return
 	}
 	subject, ok := middleware.GetAuthSubjectFromContext(c)
 	if !ok || subject.UserID <= 0 {
 		response.Unauthorized(c, "user not found in context")
+		return
+	}
+	input := request.ChannelMonitorV2Config
+	if request.VisibleGroupIDs == nil {
+		current, err := h.service.GetConfig(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		input.VisibleGroupIDs = current.VisibleGroupIDs
+	} else if err := json.Unmarshal(request.VisibleGroupIDs, &input.VisibleGroupIDs); err != nil {
+		response.BadRequest(c, "invalid visible_group_ids")
 		return
 	}
 	updated, err := h.service.UpdateConfig(c.Request.Context(), input, input.Version, subject.UserID)

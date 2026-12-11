@@ -104,6 +104,7 @@ export interface MonitorConfig {
   refresh_interval_seconds: 60 | 300
   platforms: Array<{ platform: string; enabled: boolean; models: string[] }>
   group_ids: number[]
+  visible_group_ids?: number[] | null
   health_thresholds: {
     minimum_sample: number
     warning_error_rate: number
@@ -178,6 +179,7 @@ export interface MonitorDimensions {
   platforms: Array<{ value: string; label: string; request_count: number }>
   groups: Array<{ id: number; name: string; platform?: string; request_count: number }>
   models: Array<{ value: string; label: string; platform?: string; request_count: number }>
+  default_matrix_group_by?: MonitorMatrixGroupBy
 }
 
 export interface MonitorModelRow { platform: string; model: string; metrics: MonitorMetric; health: MonitorHealth }

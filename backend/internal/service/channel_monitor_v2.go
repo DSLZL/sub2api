@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 const (
@@ -42,6 +45,7 @@ type ChannelMonitorV2Config struct {
 	RefreshIntervalSeconds int                              `json:"refresh_interval_seconds"`
 	Platforms              []ChannelMonitorV2PlatformConfig `json:"platforms"`
 	GroupIDs               []int64                          `json:"group_ids"`
+	VisibleGroupIDs        []int64                          `json:"visible_group_ids"` // nil uses the monitored group scope
 	HealthThresholds       ChannelMonitorV2HealthThresholds `json:"health_thresholds"`
 	// IgnoredErrorCategories are excluded from error_rate / health scoring.
 	// They still appear in the error breakdown with ignored=true (greyed in UI).
@@ -231,9 +235,10 @@ type ChannelMonitorV2GroupDimension struct {
 }
 
 type ChannelMonitorV2Dimensions struct {
-	Platforms []ChannelMonitorV2Dimension      `json:"platforms"`
-	Groups    []ChannelMonitorV2GroupDimension `json:"groups"`
-	Models    []ChannelMonitorV2Dimension      `json:"models"`
+	Platforms            []ChannelMonitorV2Dimension      `json:"platforms"`
+	Groups               []ChannelMonitorV2GroupDimension `json:"groups"`
+	Models               []ChannelMonitorV2Dimension      `json:"models"`
+	DefaultMatrixGroupBy ChannelMonitorV2GroupBy          `json:"default_matrix_group_by,omitempty"`
 }
 
 type ChannelMonitorV2ModelRow struct {
@@ -421,15 +426,29 @@ func (s *ChannelMonitorV2Service) GetConfig(ctx context.Context) (*ChannelMonito
 	return s.repo.GetConfig(ctx)
 }
 
-func (s *ChannelMonitorV2Service) getEnabledConfig(ctx context.Context) (*ChannelMonitorV2Config, error) {
+func (s *ChannelMonitorV2Service) getViewerConfig(ctx context.Context, filter ChannelMonitorV2Filter) (*ChannelMonitorV2Config, []int64, error) {
 	cfg, err := s.repo.GetConfig(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cfg == nil || !cfg.Enabled {
-		return nil, ErrChannelMonitorDisabled
+		return nil, nil, ErrChannelMonitorDisabled
 	}
-	return cfg, nil
+	if !filter.RestrictGroups || cfg.VisibleGroupIDs == nil {
+		return cfg, nil, nil
+	}
+	visibleGroupIDs := make([]int64, 0, len(cfg.VisibleGroupIDs))
+	for _, id := range cfg.VisibleGroupIDs {
+		if slices.Contains(filter.AllowedGroupIDs, id) && (len(cfg.GroupIDs) == 0 || slices.Contains(cfg.GroupIDs, id)) {
+			visibleGroupIDs = append(visibleGroupIDs, id)
+		}
+	}
+	for _, id := range filter.GroupIDs {
+		if !slices.Contains(visibleGroupIDs, id) {
+			return nil, nil, infraerrors.BadRequest("CHANNEL_MONITOR_V2_INVALID_GROUP_FILTER", "invalid group filter")
+		}
+	}
+	return cfg, visibleGroupIDs, nil
 }
 
 func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelMonitorV2Config, expectedVersion int, actorID int64) (*ChannelMonitorV2Config, error) {
@@ -470,13 +489,19 @@ func (s *ChannelMonitorV2Service) ParseFilter(rangeValue string, platforms, mode
 }
 
 func (s *ChannelMonitorV2Service) Dimensions(ctx context.Context, filter ChannelMonitorV2Filter) (*ChannelMonitorV2Dimensions, error) {
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, visibleGroupIDs, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
 	dims, err := s.repo.GetDimensions(ctx, filter, *cfg)
 	if err != nil {
 		return nil, err
+	}
+	if dims != nil && visibleGroupIDs != nil {
+		dims.Groups = slices.DeleteFunc(dims.Groups, func(group ChannelMonitorV2GroupDimension) bool {
+			return !slices.Contains(visibleGroupIDs, group.ID)
+		})
+		dims.DefaultMatrixGroupBy = ChannelMonitorV2GroupByPlatformModel
 	}
 	// Dimension request_count is operational volume; strip for non-admin callers
 	// at the API edge. Dimensions is shared by user/admin routes — redaction is
@@ -485,7 +510,7 @@ func (s *ChannelMonitorV2Service) Dimensions(ctx context.Context, filter Channel
 }
 
 func (s *ChannelMonitorV2Service) Snapshot(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2Snapshot, error) {
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, _, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +525,7 @@ func (s *ChannelMonitorV2Service) Snapshot(ctx context.Context, filter ChannelMo
 }
 
 func (s *ChannelMonitorV2Service) Models(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2ModelRow], error) {
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, _, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -521,9 +546,12 @@ func (s *ChannelMonitorV2Service) Matrix(ctx context.Context, filter ChannelMoni
 	if !groupBy.Valid() {
 		return nil, fmt.Errorf("%w: %s", ErrChannelMonitorV2InvalidGroupBy, groupBy)
 	}
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, visibleGroupIDs, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
+	}
+	if visibleGroupIDs != nil && (groupBy == ChannelMonitorV2GroupByPlatformGroup || groupBy == ChannelMonitorV2GroupByPlatformGroupModel) {
+		filter.AllowedGroupIDs = visibleGroupIDs
 	}
 	matrix, err := s.repo.GetMatrix(ctx, filter, *cfg, groupBy, admin)
 	if err != nil {
@@ -570,7 +598,7 @@ func (s *ChannelMonitorV2Service) Errors(ctx context.Context, filter ChannelMoni
 // Non-admin callers receive category rates + ignored flags only: absolute Count
 // is zeroed and Details (upstream messages / status codes / volume) are omitted.
 func (s *ChannelMonitorV2Service) ErrorsForViewer(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2ErrorRow], error) {
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, _, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +651,7 @@ func redactChannelMonitorV2PublicConfig(cfg *ChannelMonitorV2Config) {
 		return
 	}
 	cfg.GroupIDs = nil
+	cfg.VisibleGroupIDs = nil
 	cfg.IgnoredErrorCategories = nil
 	cfg.UpdatedBy = nil
 	for i := range cfg.Platforms {
@@ -660,7 +689,7 @@ func redactChannelMonitorV2Metric(m *ChannelMonitorV2Metric, hideThroughput bool
 }
 
 func (s *ChannelMonitorV2Service) Users(ctx context.Context, filter ChannelMonitorV2Filter, viewerID int64, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2UserRow], error) {
-	cfg, err := s.getEnabledConfig(ctx)
+	cfg, _, err := s.getViewerConfig(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -758,6 +787,12 @@ func normalizeChannelMonitorV2Config(cfg *ChannelMonitorV2Config) error {
 	cfg.GroupIDs, err = normalizeChannelMonitorV2GroupIDs(cfg.GroupIDs)
 	if err != nil {
 		return err
+	}
+	if cfg.VisibleGroupIDs != nil {
+		cfg.VisibleGroupIDs, err = normalizeChannelMonitorV2GroupIDs(cfg.VisibleGroupIDs)
+		if err != nil {
+			return err
+		}
 	}
 	cfg.IgnoredErrorCategories = normalizeChannelMonitorV2IgnoredCategories(cfg.IgnoredErrorCategories)
 	cfg.HealthThresholds = NormalizeChannelMonitorV2HealthThresholds(cfg.HealthThresholds)

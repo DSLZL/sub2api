@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql/driver"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,45 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChannelMonitorV2ConfigRoundTripsVisibleGroups(t *testing.T) {
+	tests := []struct {
+		name  string
+		value driver.Value
+		ids   []int64
+	}{
+		{"all", nil, nil},
+		{"none", "{}", []int64{}},
+		{"selected", "{7,9}", []int64{7, 9}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			repo := NewChannelMonitorV2Repository(db)
+			rows := func(version int) *sqlmock.Rows {
+				return sqlmock.NewRows([]string{
+					"version", "enabled", "refresh_interval_seconds", "platforms", "group_ids", "visible_group_ids",
+					"ignored_error_categories", "health_thresholds", "updated_at", "updated_by",
+				}).AddRow(version, true, 60, []byte("[]"), "{3}", test.value, "{}", []byte("{}"), time.Now(), nil)
+			}
+			mock.ExpectQuery("SELECT .*group_ids, visible_group_ids").WillReturnRows(rows(4))
+			cfg, err := repo.GetConfig(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, test.ids, cfg.VisibleGroupIDs)
+
+			mock.ExpectQuery(`UPDATE channel_monitor_v2_config .*visible_group_ids = \$9 .*version = \$8`).
+				WithArgs(true, 60, []byte("[]"), "{3}", "{}", sqlmock.AnyArg(), nil, 4, test.value).
+				WillReturnRows(rows(5))
+			updated, err := repo.UpdateConfig(context.Background(), *cfg, cfg.Version)
+			require.NoError(t, err)
+			require.Equal(t, test.ids, updated.VisibleGroupIDs)
+			require.Equal(t, 5, updated.Version)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
 
 func TestChannelMonitorV2DateBinOriginIsUTC(t *testing.T) {
 	require.Equal(t, "TIMESTAMPTZ '1970-01-01 00:00:00+00'", channelMonitorV2DateBinOrigin)

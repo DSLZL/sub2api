@@ -106,6 +106,9 @@ export default {
       groupsSelected: '已选择 {count} 个分组',
       groupsAll: '全部分组',
       groupsEmpty: '没有可选择的分组',
+      customGroupVisibility: '指定向用户展示组名的分组',
+      showGroupName: '展示组名',
+      showGroupNameFor: '展示分组名称 {name}',
       errorsTitle: '错误分类与忽略',
       errorsHint:
         '勾选「忽略」的类别不计入错误率与健康分，仍在错误原因列表中以灰色显示并标记忽略。未匹配的错误归入「其他」。',

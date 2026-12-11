@@ -118,6 +118,7 @@
             :options="platformOptions"
           />
           <FilterMultiSelect
+            v-if="groupOptions.length > 0"
             v-model="selectedGroupIds"
             compact
             :label="t('channelMonitorV2.filters.group')"
@@ -459,7 +460,7 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -537,7 +538,7 @@ const matrixGroupOptions = computed(() => [
   { value: 'platform_group' as MonitorMatrixGroupBy, label: t('channelMonitorV2.groupBy.platformGroup') },
   { value: 'platform_model' as MonitorMatrixGroupBy, label: t('channelMonitorV2.groupBy.platformModel') },
   { value: 'platform_group_model' as MonitorMatrixGroupBy, label: t('channelMonitorV2.groupBy.platformGroupModel') },
-])
+].filter(({ value }) => groupOptions.value.length > 0 || !isGroupMatrix(value)))
 const healthModeOptions = computed(() => [
   { value: 'overall' as HealthMode, label: t('channelMonitorV2.healthMode.overall') },
   { value: 'success' as HealthMode, label: t('channelMonitorV2.healthMode.success') },
@@ -568,6 +569,8 @@ const expandedErrors = ref(new Set<string>())
 let controller: AbortController | null = null
 let sequence = 0
 let autoRefreshTimer: number | null = null
+let dimensionsLoaded = false
+let applyingDimensions = false
 
 const hasDimensionFilter = computed(
   () => filter.value.platforms.length + filter.value.groupIds.length + filter.value.models.length > 0
@@ -616,18 +619,27 @@ const selectedGroupIds = computed({
     filter.value.groupIds = value.map(Number).filter((id) => Number.isInteger(id) && id > 0)
   },
 })
-// Soft-prune group/model selections that fall outside the platform cascade.
-// Do NOT wipe when options are temporarily empty (loading); only drop invalid ids.
+function isGroupMatrix(groupBy: MonitorMatrixGroupBy) {
+  return groupBy === 'platform_group' || groupBy === 'platform_group_model'
+}
+
+function reconcileGroupFilters() {
+  const allowed = new Set(groupOptions.value.map((item) => item.value))
+  const selected = filter.value.groupIds.filter((id) => allowed.has(String(id)))
+  if (selected.length !== filter.value.groupIds.length) {
+    filter.value.groupIds = selected
+    if (selected.length === 0) matrixGroupBy.value = 'platform_model'
+  }
+  if (allowed.size === 0 && isGroupMatrix(matrixGroupBy.value)) {
+    matrixGroupBy.value = 'platform_model'
+  }
+}
+
+// Reconcile only once the catalog is known, including an intentionally empty group list.
 watch(
   [groupOptions, modelOptions],
   () => {
-    if (groupOptions.value.length > 0) {
-      const allowed = new Set(groupOptions.value.map((item) => item.value))
-      const next = filter.value.groupIds.filter((id) => allowed.has(String(id)))
-      if (next.length !== filter.value.groupIds.length) {
-        filter.value.groupIds = next
-      }
-    }
+    if (dimensionsLoaded) reconcileGroupFilters()
     if (modelOptions.value.length > 0) {
       const allowed = new Set(modelOptions.value.map((item) => item.value))
       const next = filter.value.models.filter((model) => allowed.has(model))
@@ -655,7 +667,7 @@ const bootstrapPercent = computed(() => {
 const matrixRows = computed(() => {
   const items = matrix.value?.items || []
   // platform_group views should only show real groups, never bare platform placeholders.
-  if (matrixGroupBy.value === 'platform_group' || matrixGroupBy.value === 'platform_group_model') {
+  if (isGroupMatrix(matrixGroupBy.value)) {
     return items.filter((row) => row.group_id != null && Number(row.group_id) > 0)
   }
   return items
@@ -712,8 +724,19 @@ async function loadDimensions(signal?: AbortSignal, id = sequence) {
     models: [],
   }
   const next = await api.getDimensions(rangeOnly, isAdmin.value, signal)
-  if (id !== sequence) return
-  dimensions.value = next
+  if (id !== sequence || signal?.aborted) return
+  applyingDimensions = true
+  try {
+    if (!dimensionsLoaded && route.query.group_by == null && next.default_matrix_group_by) {
+      matrixGroupBy.value = next.default_matrix_group_by
+    }
+    dimensions.value = next
+    dimensionsLoaded = true
+    reconcileGroupFilters()
+    await nextTick()
+  } finally {
+    applyingDimensions = false
+  }
 }
 
 async function loadMetrics(signal?: AbortSignal, id = sequence) {
@@ -736,11 +759,9 @@ async function reload(silent = true) {
   refreshing.value = true
   if (!silent) loading.value = true
   try {
-    // Catalog + metrics in parallel; catalog ignores dimension filters so options never shrink.
-    await Promise.all([
-      loadDimensions(request.signal, id),
-      loadMetrics(request.signal, id),
-    ])
+    // A saved URL can contain groups the viewer can no longer select.
+    await loadDimensions(request.signal, id)
+    if (id === sequence && !request.signal.aborted) await loadMetrics(request.signal, id)
   } catch (error) {
     if ((error as { name?: string }).name !== 'CanceledError') {
       appStore.showError(extractApiErrorMessage(error, t('channelMonitorV2.loadFailed')))
@@ -756,6 +777,7 @@ async function reload(silent = true) {
 
 /** When only range changes, still refresh dimensions; dimension filters only re-load metrics. */
 async function reloadMetricsOnly(silent = true) {
+  if (!dimensionsLoaded) return reload(silent)
   controller?.abort()
   const request = new AbortController()
   controller = request
@@ -904,6 +926,7 @@ watch(
     syncQuery()
     const rangeChanged = filter.value.range !== lastRange
     lastRange = filter.value.range
+    if (applyingDimensions) return
     if (rangeChanged) void reload(true)
     else void reloadMetricsOnly(true)
   },
@@ -911,7 +934,7 @@ watch(
 )
 watch(matrixGroupBy, () => {
   syncQuery()
-  void reloadMetricsOnly(true)
+  if (!applyingDimensions) void reloadMetricsOnly(true)
 })
 watch(healthMode, syncQuery)
 watch(trendView, syncQuery)

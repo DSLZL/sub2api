@@ -108,6 +108,9 @@ export default {
       groupsSelected: '{count} groups selected',
       groupsAll: 'All groups',
       groupsEmpty: 'No groups available',
+      customGroupVisibility: 'Choose which group names users can see',
+      showGroupName: 'Show name',
+      showGroupNameFor: 'Show group name {name}',
       errorsTitle: 'Error categories and ignores',
       errorsHint:
         'Checked “ignore” categories are excluded from error rate and health score, but still appear greyed in the error breakdown. Unmatched errors roll into “Other”.',
